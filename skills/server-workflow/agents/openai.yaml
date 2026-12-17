@@ -1,0 +1,4 @@
+interface:
+  display_name: "Server Workflow"
+  short_description: "Безопасная диагностика серверов Linux по SSH"
+  default_prompt: "Используй $server-workflow для диагностики сервера текущего проекта."

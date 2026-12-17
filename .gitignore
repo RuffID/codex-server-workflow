@@ -1,0 +1,7 @@
+/config.json
+/config.json.lock
+/config.json.*.tmp
+/data/
+/skills/server-workflow/references/local-client.json
+.vs/
+*.user
