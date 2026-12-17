@@ -46,7 +46,16 @@ function Invoke-Workflow {
             }
             $line = Get-RemoteLine $Action $Name $Lines
             $settings = Get-ConnectionSettings $target
-            return Invoke-PinnedTransport $settings $line
+            $read = Invoke-PinnedTransport $settings $line
+            if ($Action -cin 'Containers','ContainerStats','ContainerState','ContainerLogs' -and
+                $read.status -ceq 'failed' -and $read['code'] -ceq 'docker-socket-permission-denied') {
+                $read = Invoke-PinnedTransport $settings "sudo -n -- $line"
+                if ($read.status -ceq 'failed' -and $read['code'] -ceq 'sudo-password-required') {
+                    $read = Invoke-PinnedTransport $settings "/usr/bin/sudo -k -S -p '' -- $line"
+                }
+                $read.usedSudo = $true
+            }
+            return $read
         }
         'Prepare' {
             if ($Confirmed -or $OperationId) { throw 'invalid-prepare' }

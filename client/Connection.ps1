@@ -111,6 +111,41 @@ function New-TransportClient($Settings, [switch]$Probe) {
     return [Renci.SshNet.SshClient]::new($Settings.HOST, [int]$Settings.PORT, $Settings.USER, $password)
 }
 
+function Get-DockerFailure([string]$Text) {
+    # Never include raw daemon output, socket paths or SSH parameters in error reports.
+    switch -Regex ($Text) {
+        'sudo:.*password is required' { return 'sudo-password-required' }
+        'sudo:.*(incorrect password|authentication failure)|sorry, try again' { return 'sudo-auth-failed' }
+        'sudo:.*(terminal is required|no tty|must have a tty)' { return 'sudo-terminal-required' }
+        'not in the sudoers|not allowed to execute|may not run sudo|sudo:.*(denied|not allowed)' { return 'sudo-denied' }
+        'sudo: (command )?not found' { return 'sudo-missing' }
+        '(permission denied|access is denied).*(docker|socket)|docker\.sock.*permission denied' { return 'docker-socket-permission-denied' }
+        'no such (container|object)' { return 'container-not-found' }
+        'client version .*too (old|new)|minimum supported api version' { return 'docker-api-version' }
+        'logging driver does not support reading' { return 'docker-logs-unsupported' }
+        'docker\.sock.*no such file or directory' { return 'docker-socket-missing' }
+        'connection refused|cannot connect to the docker daemon' { return 'docker-daemon-unavailable' }
+        'authorization denied|not authorized' { return 'docker-authorization-denied' }
+        'docker: (command )?not found' { return 'docker-cli-missing' }
+        'unknown flag|unknown shorthand flag' { return 'docker-invalid-flag' }
+        'permission denied' { return 'permission-denied' }
+        default { return 'docker-error' }
+    }
+}
+
+function Invoke-DockerSudoRead($Remote, [string]$Password) {
+    if (!$Password -or $Password -match '[\r\n\x00]') { throw 'unsupported-sudo-password' }
+    $running = $Remote.ExecuteAsync([Threading.CancellationToken]::None)
+    $stream = $Remote.CreateInputStream()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($Password + [char]10)
+        try { $stream.Write($bytes, 0, $bytes.Length) }
+        finally { [Array]::Clear($bytes, 0, $bytes.Length) }
+    } finally { $stream.Dispose() }
+    [void]$running.GetAwaiter().GetResult()
+    return $Remote.Result
+}
+
 function Invoke-ServerTransport($Settings, [string]$Line, [switch]$Probe, [switch]$Change) {
     Import-SshTransport
     $expected = if ($Probe) { '' } else { $Settings.HOSTKEY }
@@ -126,9 +161,22 @@ function Invoke-ServerTransport($Settings, [string]$Line, [switch]$Probe, [switc
         try {
             $remote.CommandTimeout = [TimeSpan]::FromSeconds(45)
             $sent = $true
-            $output = $remote.Execute()
+            if ($Line.StartsWith("/usr/bin/sudo -k -S -p '' -- ", [StringComparison]::Ordinal)) {
+                if ($Change -or $Line -cnotmatch "^/usr/bin/sudo -k -S -p '' -- docker --host unix:///var/run/docker\.sock (ps|stats|inspect|logs) ") {
+                    throw 'unsupported-sudo-command'
+                }
+                $output = Invoke-DockerSudoRead $remote $Settings.PASSWORD
+            } else {
+                $output = $remote.Execute()
+            }
             if ($null -eq $remote.ExitStatus) { throw 'unknown-exit-status' }
-            if ($remote.ExitStatus -ne 0) { return @{status='failed'; exitCode=$remote.ExitStatus} }
+            if ($remote.ExitStatus -ne 0) {
+                $failure = @{status='failed'; exitCode=$remote.ExitStatus}
+                if ($Line -cmatch "^(?:sudo -n -- |/usr/bin/sudo -k -S -p '' -- )?docker --host ") {
+                    $failure.code = Get-DockerFailure ($remote.Error + ' ' + $output)
+                }
+                return $failure
+            }
             if ($Change) { return @{status='completed'} }
             $output = Protect-Output $output $Settings
             $limit = 32768

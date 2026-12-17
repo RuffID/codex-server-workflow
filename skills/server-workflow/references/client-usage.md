@@ -59,6 +59,8 @@ pwsh -NoProfile -File $client -Command Read -RepositoryPath $repo -Project ABC -
 - Для логов Lines от 1 до 500. При truncated вывод неполный. Клиент маскирует совпадения с реквизитами, поэтому отдельные строки и цифры могут быть искажены. Не считай вывод проверенным на отсутствие других секретов.
 - При host-key-mismatch остановись, попроси владельца проверить причину смены. При ssh-failed не подбирай параметры, при ssh-dependency-missing сообщи о необходимости подготовить локальный кеш NuGet. Не обходи отказ.
 
+Для Containers, ContainerStats, ContainerState и ContainerLogs после docker-socket-permission-denied клиент повторяет ту же команду с `sudo -n --` и возвращает usedSudo. Только при sudo-password-required допускается одна автоматическая попытка через `/usr/bin/sudo -k -S` с паролем этой SSH-сессии через stdin. При sudo-auth-failed, sudo-terminal-required, sudo-denied или иной ошибке не повторяй попытки и не запрашивай пароль. Повышение не применяется к Prepare и Execute.
+
 ## Подтверждение изменений
 
 Поддерживаются только RestartContainer и RestartService. В чате Codex нужен CODEX_THREAD_ID. Сначала подготовка без SSH.

@@ -54,6 +54,11 @@ try {
     Assert-True ((Get-RemoteLine 'ServiceLogs' 'nginx' 42) -match '-n 42 -u nginx.service') 'service log range'
 
     Import-SshTransport
+    Assert-True ((Get-DockerFailure 'permission denied while trying to connect to the Docker daemon socket') -eq 'docker-socket-permission-denied') 'daemon socket denied'
+    Assert-True ((Get-DockerFailure 'dial unix /var/run/docker.sock: connect: permission denied') -eq 'docker-socket-permission-denied') 'unix socket denied'
+    Assert-True ((Get-DockerFailure 'No such container: sample') -eq 'container-not-found') 'absent container'
+    Assert-True ((Get-DockerFailure 'client version 1.0 is too old') -eq 'docker-api-version') 'incompatible API'
+    Assert-True ((Get-DockerFailure 'unclassified sensitive detail') -eq 'docker-error') 'unknown error sanitized'
     $fake = New-TransportClient @{HOST='example.invalid'; PORT='2222'; USER='testuser'} -Probe
     try {
         $pin = [ServerWorkflow.Pin]::new('')
@@ -143,6 +148,45 @@ try {
     [IO.File]::SetLastWriteTimeUtc((Join-Path $root "$expired.pending"), [datetime]::UtcNow.AddMinutes(-16))
     Assert-Blocked { Invoke-ChangeStep @change -OperationId $expired -Confirmed $true } 'operation-expired'
     Assert-True ($calls -eq 2) 'expired operation not sent'
+    Assert-True ((Get-DockerFailure 'sudo: a password is required') -eq 'sudo-password-required') 'noninteractive sudo'
+    Assert-True ((Get-DockerFailure 'sample is not allowed to execute command') -eq 'sudo-denied') 'sudo policy'
+    $attempts = [Collections.Generic.List[string]]::new()
+    $reason = 'docker-socket-permission-denied'
+    function Invoke-PinnedTransport($Settings,$Line,[switch]$Probe,[switch]$Change) {
+        $script:attempts.Add($Line)
+        if ($script:reason -eq 'sudo-password-required' -and $script:attempts.Count -eq 1) {
+            return @{status='failed';code='docker-socket-permission-denied'}
+        }
+        return @{status='failed'; code=$script:reason}
+    }
+    $denied = Invoke-Workflow Read @params -ReadApproved -Action ContainerLogs -Name web -Lines 25
+    Assert-True ($denied.usedSudo -and $attempts.Count -eq 2 -and $attempts[1] -ceq ('sudo -n -- ' + $attempts[0])) 'one identical privileged read'
+    $attempts.Clear()
+    [void](Invoke-Workflow Read @params -ReadApproved -Action Memory)
+    Assert-True ($attempts.Count -eq 1) 'no elevation outside Docker'
+    $reason = 'container-not-found'
+    $attempts.Clear()
+    [void](Invoke-Workflow Read @params -ReadApproved -Action ContainerState -Name web)
+    Assert-True ($attempts.Count -eq 1) 'no elevation for unrelated failures'
+    $attempts.Clear()
+    Assert-Blocked { Invoke-Workflow Read @params -ReadApproved -Action RestartContainer -Name web } 'unsupported-read'
+    Assert-True ($attempts.Count -eq 0) 'no restart through read'
+    $reason = 'sudo-password-required'
+    foreach ($action in 'Containers','ContainerStats','ContainerState','ContainerLogs') {
+        $attempts.Clear()
+        $item = if ($action -in 'ContainerState','ContainerLogs') { 'sample' } else { '' }
+        [void](Invoke-Workflow Read @params -ReadApproved -Action $action -Name $item)
+        Assert-True ($attempts.Count -eq 3 -and $attempts[2] -ceq ("/usr/bin/sudo -k -S -p '' -- " + $attempts[0])) 'single stdin sudo retry'
+        Assert-True (($attempts -join ' ') -notmatch 'testpass') 'no password in command'
+    }
+    $remote = [pscustomobject]@{Stream=[IO.MemoryStream]::new();Result='ok'}
+    $remote | Add-Member ScriptMethod ExecuteAsync { param($Token) return [Threading.Tasks.Task]::CompletedTask }
+    $remote | Add-Member ScriptMethod CreateInputStream { return $this.Stream }
+    $answer = Invoke-DockerSudoRead $remote 'testpass'
+    Assert-True ($answer -ceq 'ok' -and !$remote.Stream.CanWrite) 'output only and stdin closed'
+    Assert-True ([Text.Encoding]::UTF8.GetString($remote.Stream.ToArray()) -ceq "testpass`n") 'one password line'
+    Assert-Blocked { Invoke-DockerSudoRead $remote "first`nsecond" } 'unsupported-sudo-password'
+    Assert-True ((Get-DockerFailure 'sudo: 1 incorrect password attempt') -eq 'sudo-auth-failed') 'stop on sudo authentication failure'
     "PASS $count offline checks"
 } finally {
     $tempRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))
