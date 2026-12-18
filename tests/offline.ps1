@@ -406,7 +406,13 @@ try {
     Assert-True ($sqlInput.batch.IndexOf('sys.database_permissions') -ge 0 -and $sqlInput.batch.IndexOf('THROW 51000') -ge 0 -and
         $sqlInput.batch.IndexOf('THROW 51000') -lt $sqlInput.batch.IndexOf('EXEC sys.sp_executesql')) 'privilege guard precedes read'
     $guardSql = $sqlInput.batch -replace '\s+', ' '
-    $grantFilter = "FROM sys.database_permissions WHERE grantee_principal_id = USER_ID() AND state IN ('G','W') " +
+    Assert-True ($guardSql.Contains("FROM sys.database_principals WHERE sid = SUSER_SID() AND type = 'S'")) 'resolve direct database user by login SID'
+    Assert-True ($guardSql.Contains("WHERE member_principal_id = @readerId") -and
+        $guardSql.Contains("IF @readerId IS NOT NULL AND @readerId <> USER_ID()")) 'role check uses the verified principal'
+    Assert-True (!$guardSql.Contains('grantee_principal_id = USER_ID()')) 'implicit public principal is not a direct grantee'
+    Assert-True ($guardSql.Contains("IF @readerId IS NULL AND NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE principal_id = USER_ID() AND type = 'R' AND name = N'public')")) 'only implicit public context may lack a mapped SQL user'
+    Assert-True ($guardSql.Contains('IF USER_ID() IS NULL OR SUSER_SID() IS NULL')) 'unresolved identities are rejected'
+    $grantFilter = "FROM sys.database_permissions WHERE grantee_principal_id = @readerId AND state IN ('G','W') " +
         "AND permission_name NOT IN ('CONNECT','SELECT') " +
         "AND NOT (state = 'G' AND class_desc = 'DATABASE' AND permission_name IN " +
         "('VIEW ANY COLUMN ENCRYPTION KEY DEFINITION','VIEW ANY COLUMN MASTER KEY DEFINITION')) ORDER BY permission_name;"
@@ -416,7 +422,7 @@ try {
     $checks = @(
         'login-mismatch','database-mismatch','sysadmin','server-role','missing-select-all',
         'missing-connect-any','server-permission','system-database','database-owner',
-        'database-role','database-grant','database-permission'
+        'database-principal','database-role','database-grant','database-permission'
     )
     $catalogBatch = New-SqlBatch $setup.login 'master' '' -ListOnly
     foreach ($check in $checks) {

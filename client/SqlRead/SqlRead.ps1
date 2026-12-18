@@ -96,13 +96,22 @@ IF DB_ID() <= 4
     THROW 51000, 'Invalid reader permissions [system-database]', 1;
 IF USER_NAME() = 'dbo'
     THROW 51000, 'Invalid reader permissions [database-owner]', 1;
+DECLARE @readerId int = (SELECT principal_id FROM sys.database_principals
+                         WHERE sid = SUSER_SID() AND type = 'S');
+IF USER_ID() IS NULL OR SUSER_SID() IS NULL
+    THROW 51000, 'Invalid reader permissions [database-principal]', 1;
+IF @readerId IS NOT NULL AND @readerId <> USER_ID()
+    THROW 51000, 'Invalid reader permissions [database-principal]', 1;
+IF @readerId IS NULL AND NOT EXISTS
+    (SELECT 1 FROM sys.database_principals WHERE principal_id = USER_ID() AND type = 'R' AND name = N'public')
+    THROW 51000, 'Invalid reader permissions [database-principal]', 1;
 IF EXISTS (SELECT 1 FROM sys.database_role_members
-           WHERE member_principal_id = USER_ID()
+           WHERE member_principal_id = @readerId
              AND USER_NAME(role_principal_id) NOT IN ('db_datareader','db_denydatawriter'))
     THROW 51000, 'Invalid reader permissions [database-role]', 1;
 SELECT TOP (1) @denial = N'Invalid reader permissions [database-grant] [' + permission_name + N']'
 FROM sys.database_permissions
-WHERE grantee_principal_id = USER_ID() AND state IN ('G','W')
+WHERE grantee_principal_id = @readerId AND state IN ('G','W')
   AND permission_name NOT IN ('CONNECT','SELECT')
   AND NOT (state = 'G' AND class_desc = 'DATABASE' AND permission_name IN
            ('VIEW ANY COLUMN ENCRYPTION KEY DEFINITION','VIEW ANY COLUMN MASTER KEY DEFINITION'))
@@ -146,7 +155,7 @@ function Get-SqlReadFailure([int]$ExitCode, [string]$ErrorText) {
     # В JSON попадают только известные метки, без имён объектов, ролей и учётных записей.
     $reason = $Matches[1]
     if ($reason -cin @('login-mismatch','database-mismatch','sysadmin','server-role','missing-select-all',
-        'missing-connect-any','server-permission','system-database','database-owner','database-role',
+        'missing-connect-any','server-permission','system-database','database-owner','database-principal','database-role',
         'database-grant','database-permission')) {
         $failure.reason = $reason
     }
