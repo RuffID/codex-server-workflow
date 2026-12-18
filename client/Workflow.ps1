@@ -2,11 +2,18 @@ function Invoke-Workflow {
     param(
         [string]$Command, [string]$RepositoryPath, [string]$Project, [string]$Server,
         [string]$Action, [string]$Name, [int]$Lines = 100, [string]$OperationId,
-        [string]$ExpectedFingerprint,
+        [string]$ExpectedFingerprint, [string]$BackupFiles, [int]$JournalMiB,
         [switch]$ReadApproved, [switch]$Confirmed
     )
     $root = Get-RepositoryRoot $RepositoryPath
     if ($ExpectedFingerprint -and $Command -cne 'Fingerprint') { throw 'unexpected-fingerprint' }
+    if ($BackupFiles -and ($Action -cne 'DeleteBackups' -or $Command -cnotin 'Prepare','Execute')) {
+        throw 'unexpected-backup-files'
+    }
+    if ($PSBoundParameters.ContainsKey('JournalMiB') -and
+        ($Command -cnotin 'Prepare','Execute' -or $Action -cnotin 'SetJournalLimit','VacuumJournal')) {
+        throw 'unexpected-journal-size'
+    }
     $base = Split-Path $PSScriptRoot -Parent
     $file = Join-Path $base 'config.json'
     $jira = Get-JiraRegistry
@@ -41,7 +48,8 @@ function Invoke-Workflow {
     switch -CaseSensitive ($Command) {
         'Read' {
             if (!$ReadApproved) { throw 'read-approval-required' }
-            if ($Action -cnotin 'Uptime','Disk','Memory','Processes','Containers','ContainerStats','ContainerState','ContainerLogs','ServiceState','ServiceLogs') {
+            if ($Action -cnotin 'Uptime','Disk','Memory','Processes','Containers','ContainerStats','ContainerState','ContainerLogs',
+                'ServiceState','ServiceLogs','DiskUsage','DockerDisk','DockerImages','BackupFiles','ContainerMemory','SqlMemoryLimits','JournalStatus') {
                 throw 'unsupported-read'
             }
             $line = Get-RemoteLine $Action $Name $Lines
@@ -57,6 +65,14 @@ function Invoke-Workflow {
             }
             return $read
         }
+        'SqlMemory' {
+            if (!$ReadApproved) { throw 'read-approval-required' }
+            if ($Action -or $OperationId -or $Confirmed) { throw 'unexpected-sql-parameters' }
+            $line = Get-RemoteLine 'SqlMemory' $Name 1
+            if ($env:CODEX_THREAD_ID -or [Console]::IsInputRedirected) { throw 'interactive-only' }
+            $settings = Get-ConnectionSettings $target
+            return Invoke-PinnedTransport $settings $line -ManualSql
+        }
         'Prepare' {
             if ($Confirmed -or $OperationId) { throw 'invalid-prepare' }
         }
@@ -66,5 +82,5 @@ function Invoke-Workflow {
         default { throw 'unsupported-command' }
     }
     $settings = Get-ConnectionSettings $target
-    return Invoke-ChangeStep (Join-Path $base 'data') $env:CODEX_THREAD_ID $root $target $settings $Action $Name $OperationId $Confirmed
+    return Invoke-ChangeStep (Join-Path $base 'data') $env:CODEX_THREAD_ID $root $target $settings $Action $Name $OperationId $Confirmed $BackupFiles $JournalMiB
 }

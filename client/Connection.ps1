@@ -80,7 +80,7 @@ function Get-ConnectionSettings($Target, [switch]$Probe) {
     return $values
 }
 
-function Invoke-PinnedTransport($Settings, [string]$Line, [switch]$Probe, [switch]$Change, [string]$ExpectedFingerprint) {
+function Invoke-PinnedTransport($Settings, [string]$Line, [switch]$Probe, [switch]$Change, [string]$ExpectedFingerprint, [switch]$ManualSql) {
     if ($Probe -or !$Settings.HOSTKEY) {
         # The probe always rejects the handshake before password authentication.
         $seen = Invoke-ServerTransport $Settings '' -Probe
@@ -93,7 +93,7 @@ function Invoke-PinnedTransport($Settings, [string]$Line, [switch]$Probe, [switc
     }
     Save-FirstFingerprint $Settings.PinPath $Settings.HOSTKEY
     if ($Probe) { return @{status='pinned'; fingerprint=$Settings.HOSTKEY} }
-    return Invoke-ServerTransport $Settings $Line -Change:$Change
+    return Invoke-ServerTransport $Settings $Line -Change:$Change -ManualSql:$ManualSql
 }
 
 function Protect-Output([string]$Text, $Settings) {
@@ -135,18 +135,24 @@ function Get-DockerFailure([string]$Text) {
 
 function Invoke-DockerSudoRead($Remote, [string]$Password) {
     if (!$Password -or $Password -match '[\r\n\x00]') { throw 'unsupported-sudo-password' }
+    return Invoke-RemoteInput $Remote @($Password)
+}
+
+function Invoke-RemoteInput($Remote, [string[]]$Fields) {
     $running = $Remote.ExecuteAsync([Threading.CancellationToken]::None)
     $stream = $Remote.CreateInputStream()
     try {
-        $bytes = [Text.Encoding]::UTF8.GetBytes($Password + [char]10)
-        try { $stream.Write($bytes, 0, $bytes.Length) }
-        finally { [Array]::Clear($bytes, 0, $bytes.Length) }
+        foreach ($field in $Fields) {
+            $bytes = [Text.Encoding]::UTF8.GetBytes($field + [char]10)
+            try { $stream.Write($bytes, 0, $bytes.Length) }
+            finally { [Array]::Clear($bytes, 0, $bytes.Length) }
+        }
     } finally { $stream.Dispose() }
     [void]$running.GetAwaiter().GetResult()
     return $Remote.Result
 }
 
-function Invoke-ServerTransport($Settings, [string]$Line, [switch]$Probe, [switch]$Change) {
+function Invoke-ServerTransport($Settings, [string]$Line, [switch]$Probe, [switch]$Change, [switch]$ManualSql) {
     Import-SshTransport
     $expected = if ($Probe) { '' } else { $Settings.HOSTKEY }
     $pin = [ServerWorkflow.Pin]::new($expected)
@@ -161,7 +167,10 @@ function Invoke-ServerTransport($Settings, [string]$Line, [switch]$Probe, [switc
         try {
             $remote.CommandTimeout = [TimeSpan]::FromSeconds(45)
             $sent = $true
-            if ($Line.StartsWith("/usr/bin/sudo -k -S -p '' -- ", [StringComparison]::Ordinal)) {
+            if ($ManualSql) {
+                if ($Change -or $Probe -or $env:CODEX_THREAD_ID -or [Console]::IsInputRedirected) { throw 'interactive-only' }
+                $output = Invoke-ManualSqlInput $remote
+            } elseif ($Line.StartsWith("/usr/bin/sudo -k -S -p '' -- ", [StringComparison]::Ordinal)) {
                 if ($Change -or $Line -cnotmatch "^/usr/bin/sudo -k -S -p '' -- docker --host unix:///var/run/docker\.sock (ps|stats|inspect|logs) ") {
                     throw 'unsupported-sudo-command'
                 }
@@ -172,12 +181,17 @@ function Invoke-ServerTransport($Settings, [string]$Line, [switch]$Probe, [switc
             if ($null -eq $remote.ExitStatus) { throw 'unknown-exit-status' }
             if ($remote.ExitStatus -ne 0) {
                 $failure = @{status='failed'; exitCode=$remote.ExitStatus}
+                if ($ManualSql) {
+                    $failure.code = if ($remote.ExitStatus -eq 127) { 'sqlcmd-missing' } else { 'sql-memory-failed' }
+                    return $failure
+                }
                 if ($Line -cmatch "^(?:sudo -n -- |/usr/bin/sudo -k -S -p '' -- )?docker --host ") {
                     $failure.code = Get-DockerFailure ($remote.Error + ' ' + $output)
                 }
                 return $failure
             }
             if ($Change) { return @{status='completed'} }
+            if ($ManualSql) { return ConvertFrom-SqlMemoryOutput $output }
             $output = Protect-Output $output $Settings
             $limit = 32768
             return @{status='ok'; truncated=($output.Length -gt $limit); output=$output.Substring(0,[Math]::Min($limit,$output.Length))}

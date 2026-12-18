@@ -1,6 +1,11 @@
-function Get-RemoteLine([string]$Action, [string]$Name, [int]$Lines) {
+function Get-RemoteLine([string]$Action, [string]$Name, [int]$Lines, [string]$BackupFiles, [int]$JournalMiB) {
     $docker = 'docker --host unix:///var/run/docker.sock'
-    if ($Action -cin 'ContainerLogs','ContainerState','RestartContainer','ServiceState','ServiceLogs','RestartService') {
+    if ($BackupFiles -and $Action -cne 'DeleteBackups') { throw 'unexpected-backup-files' }
+    if ($Action -cin 'SetJournalLimit','VacuumJournal') {
+        if ($JournalMiB -le 0) { throw 'invalid-journal-size' }
+    } elseif ($JournalMiB) { throw 'unexpected-journal-size' }
+    if ($Action -cin 'ContainerLogs','ContainerState','RestartContainer','ServiceState','ServiceLogs','RestartService',
+        'DiskUsage','BackupFiles','DeleteBackups','ContainerMemory','SqlMemoryLimits','SqlMemory') {
         if ($Name -cnotmatch '\A[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\z') { throw 'invalid-target-name' }
     } elseif ($Name) { throw 'unexpected-target-name' }
     if ($Lines -lt 1 -or $Lines -gt 500) { throw 'invalid-line-count' }
@@ -8,6 +13,14 @@ function Get-RemoteLine([string]$Action, [string]$Name, [int]$Lines) {
         'Uptime'         { return 'uptime' }
         'Memory'         { return 'free -m' }
         'Disk'           { return 'df -h --local --output=size,used,avail,pcent,target' }
+        'DiskUsage'      { return Get-DiskUsageLine $Name }
+        'JournalStatus'  { return Get-JournalStatusLine }
+        'DockerDisk'     { return "$docker system df" }
+        'DockerImages'   { return "$docker image ls --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}} {{.Size}} {{.CreatedAt}}'" }
+        'BackupFiles'    { return Get-BackupLine $docker $Name }
+        'ContainerMemory' { return "$docker inspect --type container --format 'memoryBytes={{.HostConfig.Memory}} memorySwapBytes={{.HostConfig.MemorySwap}}' $Name" }
+        'SqlMemoryLimits' { return Get-SqlLimitsLine $docker $Name }
+        'SqlMemory'       { return Get-SqlMemoryLine $docker $Name }
         'Processes'      { return 'ps -eo pid,comm,pcpu,pmem --sort=-pcpu' }
         'Containers'     { return "$docker ps -a --format '{{.Names}} {{.Status}}'" }
         'ContainerStats' { return "$docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}'" }
@@ -17,6 +30,10 @@ function Get-RemoteLine([string]$Action, [string]$Name, [int]$Lines) {
         'ServiceLogs'    { return "journalctl --no-pager -o short-iso -n $Lines -u $Name.service" }
         'RestartContainer' { return "$docker restart $Name" }
         'RestartService' { return "systemctl --no-ask-password restart $Name.service" }
+        'SetJournalLimit' { return Get-JournalLimitLine $JournalMiB }
+        'VacuumJournal'  { return "journalctl --rotate --vacuum-size=$($JournalMiB)M" }
+        'PruneImages'    { return "$docker image prune --all --force" }
+        'DeleteBackups'  { return Get-BackupLine $docker $Name -Delete -BackupFiles $BackupFiles }
         default { throw 'unsupported-operation' }
     }
 }
@@ -26,10 +43,10 @@ function Get-OperationHash([string[]]$Parts) {
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($inputBytes))
 }
 
-function Invoke-ChangeStep($Directory, $Thread, $Root, $Target, $Settings, $Action, $Name, $OperationId, $Confirmed) {
+function Invoke-ChangeStep($Directory, $Thread, $Root, $Target, $Settings, $Action, $Name, $OperationId, $Confirmed, $BackupFiles, [int]$JournalMiB) {
     if (!$Thread) { throw 'chat-id-required' }
-    if ($Action -cnotin 'RestartService','RestartContainer') { throw 'unsupported-change' }
-    $line = Get-RemoteLine $Action $Name 1
+    if ($Action -cnotin 'RestartService','RestartContainer','PruneImages','DeleteBackups','SetJournalLimit','VacuumJournal') { throw 'unsupported-change' }
+    $line = Get-RemoteLine $Action $Name 1 $BackupFiles $JournalMiB
     $hash = Get-OperationHash @($Thread,$Root,$Target.project,$Target.server,$Settings.HOST,$Settings.PORT,$Settings.USER,$Settings.HOSTKEY,$line)
     if (!$OperationId) {
         if ($Confirmed) { throw 'prepare-first' }

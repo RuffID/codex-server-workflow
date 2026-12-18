@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory)][string]$RepositoryPath,
     [string]$Project, [string]$Server, [string]$Action,
     [string]$Name, [int]$Lines = 100, [string]$OperationId,
-    [string]$ExpectedFingerprint,
+    [string]$ExpectedFingerprint, [string]$BackupFiles, [int]$JournalMiB,
     [switch]$ReadApproved, [switch]$Confirmed
 )
 
@@ -16,6 +16,7 @@ $VerbosePreference = $DebugPreference = 'SilentlyContinue'
 try {
     . "$PSScriptRoot/Projects.ps1"
     . "$PSScriptRoot/Connection.ps1"
+    . "$PSScriptRoot/Storage.ps1"
     . "$PSScriptRoot/Operations.ps1"
     . "$PSScriptRoot/Workflow.ps1"
     $result = Invoke-Workflow @PSBoundParameters

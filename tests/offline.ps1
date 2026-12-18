@@ -1,7 +1,7 @@
 #requires -Version 7.5
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-foreach ($file in 'Projects','Connection','Operations','Workflow') { . "$PSScriptRoot/../client/$file.ps1" }
+foreach ($file in 'Projects','Connection','Storage','Operations','Workflow') { . "$PSScriptRoot/../client/$file.ps1" }
 
 $count = 0
 function Assert-True([bool]$Value, [string]$Label) {
@@ -51,6 +51,59 @@ try {
     Assert-Blocked { Get-RemoteLine 'RestartContainer' '--all' 1 } 'invalid-target-name'
     Assert-Blocked { Get-RemoteLine 'ContainerLogs' 'web' 501 } 'invalid-line-count'
     Assert-Blocked { Get-RemoteLine 'Shell' 'x' 1 } 'unexpected-target-name'
+    $backup = 'backup_Example_2026.12.17_100630.bak'
+    $another = 'backup_Example_2026.12.17_100631.bak'
+    $both = "$backup,$another"
+    Assert-True ((Get-RemoteLine DiskUsage Var 1) -ceq 'du -x -h --max-depth=1 -- /var') 'one filesystem'
+    Assert-Blocked { Get-RemoteLine DiskUsage etc 1 } 'unsupported-disk-location'
+    Assert-Blocked { Get-RemoteLine DiskUsage '../' 1 } 'invalid-target-name'
+    $journalStatus = Get-RemoteLine JournalStatus '' 1
+    Assert-True ($journalStatus.Contains('journalctl --disk-usage') -and $journalStatus.Contains('cat-config systemd/journald.conf') -and
+        $journalStatus -notmatch 'vacuum|rotate|restart|mkdir|sudo') 'journal read has no changes'
+    Assert-Blocked { Get-RemoteLine JournalStatus 'other' 1 } 'unexpected-target-name'
+    Assert-Blocked { Get-RemoteLine JournalStatus '' 1 -JournalMiB 512 } 'unexpected-journal-size'
+    foreach ($action in 'SetJournalLimit','VacuumJournal') {
+        Assert-Blocked { Get-RemoteLine $action '' 1 } 'invalid-journal-size'
+        Assert-Blocked { Get-RemoteLine $action '' 1 -JournalMiB -1 } 'invalid-journal-size'
+        Assert-Blocked { Get-RemoteLine $action 'other' 1 -JournalMiB 512 } 'unexpected-target-name'
+        Assert-Blocked { Get-RemoteLine $action '' 1 -JournalMiB 512 -BackupFiles 'other' } 'unexpected-backup-files'
+    }
+    $limitLine = Get-RemoteLine SetJournalLimit '' 1 -JournalMiB 512
+    Assert-True ($limitLine.Contains('set -eC;') -and $limitLine.Contains('test ! -L "$d"') -and
+        $limitLine.Contains('test ! -e "$f"; test ! -L "$f"') -and $limitLine.Contains('90-server-workflow.conf') -and
+        $limitLine.Contains('[Journal]\nSystemMaxUse=512M\n') -and $limitLine -notmatch 'restart|vacuum|sudo') 'exclusive journal drop-in only'
+    Assert-True ((Get-RemoteLine VacuumJournal '' 1 -JournalMiB 512) -ceq 'journalctl --rotate --vacuum-size=512M') 'journal rotation and archive cleanup only'
+    Assert-True ((Get-RemoteLine DockerDisk '' 1).EndsWith(' system df')) 'docker reclaimable space'
+    Assert-True ((Get-RemoteLine DockerImages '' 1).Contains(' image ls --no-trunc')) 'image inventory'
+    Assert-True ((Get-RemoteLine ContainerMemory db 1).Contains('.HostConfig.MemorySwap')) 'container limits only'
+    $limits = Get-RemoteLine SqlMemoryLimits db 1
+    Assert-True ($limits.Contains('ENVIRON["MSSQL_MEMORY_LIMIT_MB"]') -and $limits.Contains('memorylimitmb') -and
+        $limits -notmatch 'sqlcmd|printenv|password|cat |\.Config\.Env') 'numeric Linux settings only'
+    $query = Get-RemoteLine SqlMemory db 1
+    Assert-True ($query.Contains('FROM sys.configurations') -and $query.Contains('value_in_use') -and
+        $query -notmatch ' -P |testpass|sp_configure|RECONFIGURE') 'fixed memory query without credentials'
+    $rows = "max server memory (MB)|2048|2048`r`nmin server memory (MB)|0|16`r`n"
+    $memoryResult = ConvertFrom-SqlMemoryOutput $rows
+    Assert-True ($memoryResult.memory.max.inUseMB -eq 2048 -and $memoryResult.memory.min.configuredMB -eq 0 -and
+        $memoryResult.memory.min.inUseMB -eq 16) 'configured versus effective memory'
+    foreach ($bad in '',"max server memory (MB)|0|1","$rows$rows",($rows + 'private data')) {
+        $answer = ConvertFrom-SqlMemoryOutput $bad
+        Assert-True ($answer.status -eq 'failed' -and !$answer.ContainsKey('memory')) 'no arbitrary SQL output'
+    }
+    $inventory = Get-RemoteLine BackupFiles db 1
+    Assert-True ($inventory.Contains('-maxdepth 1') -and $inventory.Contains('-type f') -and
+        $inventory.Contains('%s %f') -and $inventory -notmatch 'rm |delete') 'bounded backup inventory'
+    foreach ($action in 'BackupFiles','DeleteBackups','SqlMemoryLimits','SqlMemory','ContainerMemory') {
+        Assert-Blocked { Get-RemoteLine $action 'db;whoami' 1 } 'invalid-target-name'
+    }
+    foreach ($bad in '',"../$backup","$backup/","$backup;id","$backup`n",$backup.Replace('.bak','.mdf'),
+        'backup_*.bak',"$backup,$backup","$backup,",'--help','/var/opt/mssql/backups') {
+        Assert-Blocked { Get-RemoteLine DeleteBackups db 1 $bad } 'invalid-backup-list'
+    }
+    Assert-Blocked { Get-RemoteLine DeleteBackups db 1 (('a,' * 100) + 'b') } 'too-many-backups'
+    Assert-Blocked { Get-RemoteLine DeleteBackups db 1 } 'invalid-backup-list'
+    Assert-Blocked { Get-RemoteLine PruneImages '' 1 $backup } 'unexpected-backup-files'
+    Assert-Blocked { Get-RemoteLine PruneImages db 1 } 'unexpected-target-name'
     Assert-True ((Get-RemoteLine 'ServiceLogs' 'nginx' 42) -match '-n 42 -u nginx.service') 'service log range'
 
     Import-SshTransport
@@ -82,7 +135,7 @@ try {
     function Get-JiraRegistry { return $script:jira }
     function Get-SettingNames { return $script:names }
     function Get-ConnectionSettings($Target,[switch]$Probe) { return $script:sample }
-    function Invoke-ServerTransport($Settings,$Line,[switch]$Probe,[switch]$Change) {
+    function Invoke-ServerTransport($Settings,$Line,[switch]$Probe,[switch]$Change,[switch]$ManualSql) {
         if ($Probe) {
             $script:probes++
             if (!$script:presented) { return @{status='ssh-failed'} }
@@ -102,6 +155,22 @@ try {
     Assert-Blocked { Invoke-Workflow Execute @params -Action RestartService -Name nginx } 'confirmation-required'
     Assert-Blocked { Invoke-Workflow Read -RepositoryPath 'D:/Work/Repo' -Project XYZ -Server PROD -ReadApproved } 'project-not-registered'
     Assert-Blocked { Invoke-Workflow Register @params } 'confirmation-required'
+    foreach ($action in 'DeleteBackups','PruneImages','SqlMemory','SetJournalLimit','VacuumJournal') {
+        Assert-Blocked { Invoke-Workflow Read @params -ReadApproved -Action $action } 'unsupported-read'
+    }
+    Assert-Blocked { Invoke-Workflow Read @params -Action JournalStatus } 'read-approval-required'
+    Assert-Blocked { Invoke-Workflow Read @params -Action JournalStatus -ReadApproved -JournalMiB 512 } 'unexpected-journal-size'
+    Assert-Blocked { Invoke-Workflow Prepare @params -Action RestartService -Name systemd-journald -JournalMiB 512 } 'unexpected-journal-size'
+    Assert-Blocked { Invoke-Workflow Execute @params -Action VacuumJournal -JournalMiB 512 } 'confirmation-required'
+    foreach ($action in 'DiskUsage','DockerDisk','DockerImages','BackupFiles','SqlMemoryLimits','ContainerMemory') {
+        Assert-Blocked { Invoke-Workflow Read @params -Action $action } 'read-approval-required'
+    }
+    Assert-Blocked { Invoke-Workflow Read @params -Action BackupFiles -Name db -BackupFiles $backup -ReadApproved } 'unexpected-backup-files'
+    Assert-Blocked { Invoke-Workflow SqlMemory @params -Name db } 'read-approval-required'
+    Assert-Blocked { Invoke-Workflow SqlMemory @params -Name db -ReadApproved -Action Other } 'unexpected-sql-parameters'
+    if ($env:CODEX_THREAD_ID -or [Console]::IsInputRedirected) {
+        Assert-Blocked { Invoke-Workflow SqlMemory @params -Name db -ReadApproved } 'interactive-only'
+    }
     Assert-True ($calls -eq 0 -and $probes -eq 0 -and ![IO.File]::Exists($pinPath)) 'rejected before transport'
     $sample.HOSTKEY = Get-PinnedFingerprint $pinPath ''
     Assert-True (!$sample.HOSTKEY) 'no previous fingerprint'
@@ -148,6 +217,42 @@ try {
     [IO.File]::SetLastWriteTimeUtc((Join-Path $root "$expired.pending"), [datetime]::UtcNow.AddMinutes(-16))
     Assert-Blocked { Invoke-ChangeStep @change -OperationId $expired -Confirmed $true } 'operation-expired'
     Assert-True ($calls -eq 2) 'expired operation not sent'
+    $delete = @($root,'thread-one',$root,$selected,$sample,'DeleteBackups','db')
+    $pending = Invoke-ChangeStep @delete -BackupFiles $both
+    $deleteId = $pending.operationId
+    Assert-True ($pending.command.EndsWith("sh $backup $another") -and $pending.command.Contains('test ! -L "$file"') -and
+        $pending.command.Contains('pwd -P') -and $pending.command.Contains('rm -- "$@"') -and
+        $pending.command -notmatch 'sudo|rm -[rf]|\*') 'exact files, physical path and no recursion'
+    Assert-Blocked { Invoke-ChangeStep @delete -OperationId $deleteId -BackupFiles $both } 'confirmation-required'
+    Assert-Blocked { Invoke-ChangeStep @delete -OperationId $deleteId -Confirmed $true -BackupFiles $backup } 'operation-changed'
+    $delete[6] = 'other'
+    Assert-Blocked { Invoke-ChangeStep @delete -OperationId $deleteId -Confirmed $true -BackupFiles $both } 'operation-changed'
+    $delete[6] = 'db'
+    $prune = @($root,'thread-one',$root,$selected,$sample,'PruneImages','')
+    $imagePlan = Invoke-ChangeStep @prune
+    Assert-True ($imagePlan.command -ceq 'docker --host unix:///var/run/docker.sock image prune --all --force') 'no volume or container prune'
+    Assert-Blocked { Invoke-ChangeStep @prune -OperationId $deleteId -Confirmed $true } 'operation-changed'
+    Assert-True ($calls -eq 2) 'no transport during storage preparation or mismatch'
+    Assert-True ((Invoke-ChangeStep @delete -OperationId $deleteId -Confirmed $true -BackupFiles $both).status -eq 'unknown') 'lost deletion response'
+    Assert-Blocked { Invoke-ChangeStep @delete -OperationId $deleteId -Confirmed $true -BackupFiles $both } 'no-pending-operation'
+    Assert-True ((Invoke-ChangeStep @prune -OperationId $imagePlan.operationId -Confirmed $true).status -eq 'unknown') 'lost prune response'
+    Assert-Blocked { Invoke-ChangeStep @prune -OperationId $imagePlan.operationId -Confirmed $true } 'no-pending-operation'
+    Assert-True ($calls -eq 4) 'one send per confirmation'
+    $journal = @($root,'thread-one',$root,$selected,$sample,'SetJournalLimit','')
+    $limitId = (Invoke-ChangeStep @journal -JournalMiB 512).operationId
+    Assert-Blocked { Invoke-ChangeStep @journal -JournalMiB 512 -OperationId $limitId } 'confirmation-required'
+    Assert-Blocked { Invoke-ChangeStep @journal -JournalMiB 256 -OperationId $limitId -Confirmed $true } 'operation-changed'
+    $journal[5] = 'VacuumJournal'
+    Assert-Blocked { Invoke-ChangeStep @journal -JournalMiB 512 -OperationId $limitId -Confirmed $true } 'operation-changed'
+    $vacuumId = (Invoke-ChangeStep @journal -JournalMiB 512).operationId
+    Assert-Blocked { Invoke-ChangeStep @journal -JournalMiB 64 -OperationId $vacuumId -Confirmed $true } 'operation-changed'
+    Assert-True ($calls -eq 4) 'no journal changes during prepare or mismatch'
+    Assert-True ((Invoke-ChangeStep @journal -JournalMiB 512 -OperationId $vacuumId -Confirmed $true).status -eq 'unknown') 'lost vacuum response'
+    Assert-Blocked { Invoke-ChangeStep @journal -JournalMiB 512 -OperationId $vacuumId -Confirmed $true } 'no-pending-operation'
+    $journal[5] = 'SetJournalLimit'
+    Assert-True ((Invoke-ChangeStep @journal -JournalMiB 512 -OperationId $limitId -Confirmed $true).status -eq 'unknown') 'lost configuration response'
+    Assert-Blocked { Invoke-ChangeStep @journal -JournalMiB 512 -OperationId $limitId -Confirmed $true } 'no-pending-operation'
+    Assert-True ($calls -eq 6) 'journal changes sent once each'
     Assert-True ((Get-DockerFailure 'sudo: a password is required') -eq 'sudo-password-required') 'noninteractive sudo'
     Assert-True ((Get-DockerFailure 'sample is not allowed to execute command') -eq 'sudo-denied') 'sudo policy'
     $attempts = [Collections.Generic.List[string]]::new()
@@ -164,6 +269,19 @@ try {
     $attempts.Clear()
     [void](Invoke-Workflow Read @params -ReadApproved -Action Memory)
     Assert-True ($attempts.Count -eq 1) 'no elevation outside Docker'
+    $attempts.Clear()
+    [void](Invoke-Workflow Read @params -ReadApproved -Action JournalStatus)
+    Assert-True ($attempts.Count -eq 1 -and $attempts[0] -ceq $journalStatus) 'journal read without elevation'
+    foreach ($action in 'DiskUsage','DockerDisk','DockerImages','BackupFiles','SqlMemoryLimits','ContainerMemory') {
+        $item = switch ($action) {
+            'DiskUsage' { 'Var' }
+            { $_ -in 'DockerDisk','DockerImages' } { '' }
+            default { 'db' }
+        }
+        $attempts.Clear()
+        [void](Invoke-Workflow Read @params -ReadApproved -Action $action -Name $item)
+        Assert-True ($attempts.Count -eq 1 -and $attempts[0] -ceq (Get-RemoteLine $action $item 100)) 'storage read without elevation'
+    }
     $reason = 'container-not-found'
     $attempts.Clear()
     [void](Invoke-Workflow Read @params -ReadApproved -Action ContainerState -Name web)
@@ -185,6 +303,10 @@ try {
     $answer = Invoke-DockerSudoRead $remote 'testpass'
     Assert-True ($answer -ceq 'ok' -and !$remote.Stream.CanWrite) 'output only and stdin closed'
     Assert-True ([Text.Encoding]::UTF8.GetString($remote.Stream.ToArray()) -ceq "testpass`n") 'one password line'
+    $remote.Stream = [IO.MemoryStream]::new()
+    $answer = Invoke-RemoteInput $remote @('sample-login', 'sample-! $value')
+    Assert-True ($answer -ceq 'ok' -and !$remote.Stream.CanWrite) 'two-field input closed'
+    Assert-True ([Text.Encoding]::UTF8.GetString($remote.Stream.ToArray()) -ceq ("sample-login`n" + 'sample-! $value' + "`n")) 'literal values on separate stdin lines'
     Assert-Blocked { Invoke-DockerSudoRead $remote "first`nsecond" } 'unsupported-sudo-password'
     Assert-True ((Get-DockerFailure 'sudo: 1 incorrect password attempt') -eq 'sudo-auth-failed') 'stop on sudo authentication failure'
     "PASS $count offline checks"
