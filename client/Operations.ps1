@@ -1,11 +1,12 @@
-function Get-RemoteLine([string]$Action, [string]$Name, [int]$Lines, [string]$BackupFiles, [int]$JournalMiB) {
+function Get-RemoteLine([string]$Action, [string]$Name, [int]$Lines, [string]$BackupFiles, [int]$JournalMiB,
+                        [string]$LogDate, [string]$LogMatch, [int]$LogAfter, [string]$UntilUtc) {
     $docker = 'docker --host unix:///var/run/docker.sock'
     if ($BackupFiles -and $Action -cne 'DeleteBackups') { throw 'unexpected-backup-files' }
     if ($Action -cin 'SetJournalLimit','VacuumJournal') {
         if ($JournalMiB -le 0) { throw 'invalid-journal-size' }
     } elseif ($JournalMiB) { throw 'unexpected-journal-size' }
-    if ($Action -cin 'ContainerLogs','ContainerState','RestartContainer','ServiceState','ServiceLogs','RestartService',
-        'DiskUsage','BackupFiles','DeleteBackups','ContainerMemory','SqlMemoryLimits','SqlMemory') {
+    if ($Action -cin 'ContainerLogs','ContainerFileLogs','ContainerState','ContainerMounts','RestartContainer','ServiceState','ServiceLogs','RestartService',
+        'DiskUsage','BackupFiles','DeleteBackups','ContainerMemory','WpfReleaseStatus','VolumeCreatedAt','VolumeEvents','SqlMemoryLimits','SqlMemory') {
         if ($Name -cnotmatch '\A[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\z') { throw 'invalid-target-name' }
     } elseif ($Name) { throw 'unexpected-target-name' }
     if ($Lines -lt 1 -or $Lines -gt 500) { throw 'invalid-line-count' }
@@ -19,13 +20,36 @@ function Get-RemoteLine([string]$Action, [string]$Name, [int]$Lines, [string]$Ba
         'DockerImages'   { return "$docker image ls --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}} {{.Size}} {{.CreatedAt}}'" }
         'BackupFiles'    { return Get-BackupLine $docker $Name }
         'ContainerMemory' { return "$docker inspect --type container --format 'memoryBytes={{.HostConfig.Memory}} memorySwapBytes={{.HostConfig.MemorySwap}}' $Name" }
+        'WpfReleaseStatus' { return Get-WpfReleaseStatusLine $docker $Name }
+        'VolumeCreatedAt' { return "$docker volume inspect --format '{{.CreatedAt}}' $Name" }
+        'VolumeEvents' {
+            $format = '{{.Time}} {{.Action}} {{with .Actor.Attributes.container}}{{printf "%.12s" .}}{{end}} {{with .Actor.Attributes.destination}}{{json .}}{{end}}'
+            return "$docker events --since 336h --until `"`$(date -u +%s)`" --filter type=volume --filter volume=$Name --format '$format'"
+        }
         'SqlMemoryLimits' { return Get-SqlLimitsLine $docker $Name }
         'SqlMemory'       { return Get-SqlMemoryLine $docker $Name }
         'Processes'      { return 'ps -eo pid,comm,pcpu,pmem --sort=-pcpu' }
         'Containers'     { return "$docker ps -a --format '{{.Names}} {{.Status}}'" }
         'ContainerStats' { return "$docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}'" }
         'ContainerState' { return "$docker inspect --type container --format '{{.State.Status}} {{.State.StartedAt}} {{.RestartCount}}' $Name" }
-        'ContainerLogs'  { return "$docker logs --timestamps --tail $Lines $Name 2>&1" }
+        'ContainerMounts' {
+            $format = '{{range .Mounts}}type={{.Type}} {{if .Name}}volume={{json .Name}} {{end}}destination={{json .Destination}} rw={{println .RW}}{{else}}no-mounts{{end}}'
+            return "$docker inspect --type container --format '$format' $Name"
+        }
+        'ContainerLogs' {
+            if ($UntilUtc) {
+                $instant = [datetime]::MinValue
+                if ($UntilUtc -cnotmatch '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\z' -or
+                    ![datetime]::TryParseExact($UntilUtc, "yyyy-MM-dd'T'HH:mm:ss'Z'", [cultureinfo]::InvariantCulture,
+                        [Globalization.DateTimeStyles]::None, [ref]$instant)) { throw 'invalid-log-cutoff' }
+                if ($instant.Year -lt 1971 -or $instant.Year -gt 9998) { throw 'invalid-log-cutoff' }
+                # Docker applies --tail before --until. Read a bounded historical minute instead.
+                $since = $instant.AddMinutes(-1).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [cultureinfo]::InvariantCulture)
+                return "$docker logs --timestamps --since $since --until $UntilUtc $Name 2>&1"
+            }
+            return "$docker logs --timestamps --tail $Lines $Name 2>&1"
+        }
+        'ContainerFileLogs' { return Get-ContainerFileLogLine $docker $Name $Lines $LogDate $LogMatch $LogAfter }
         'ServiceState'   { return "systemctl --no-pager show --property=ActiveState,SubState,ActiveEnterTimestamp $Name.service" }
         'ServiceLogs'    { return "journalctl --no-pager -o short-iso -n $Lines -u $Name.service" }
         'RestartContainer' { return "$docker restart $Name" }

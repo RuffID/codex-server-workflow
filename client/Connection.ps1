@@ -80,7 +80,7 @@ function Get-ConnectionSettings($Target, [switch]$Probe) {
     return $values
 }
 
-function Invoke-PinnedTransport($Settings, [string]$Line, [switch]$Probe, [switch]$Change, [string]$ExpectedFingerprint, [switch]$ManualSql) {
+function Invoke-PinnedTransport($Settings, [string]$Line, [switch]$Probe, [switch]$Change, [string]$ExpectedFingerprint, [switch]$ManualSql, $SqlRead) {
     if ($Probe -or !$Settings.HOSTKEY) {
         # The probe always rejects the handshake before password authentication.
         $seen = Invoke-ServerTransport $Settings '' -Probe
@@ -93,6 +93,7 @@ function Invoke-PinnedTransport($Settings, [string]$Line, [switch]$Probe, [switc
     }
     Save-FirstFingerprint $Settings.PinPath $Settings.HOSTKEY
     if ($Probe) { return @{status='pinned'; fingerprint=$Settings.HOSTKEY} }
+    if ($SqlRead) { return Invoke-ServerTransport $Settings $Line -SqlRead $SqlRead }
     return Invoke-ServerTransport $Settings $Line -Change:$Change -ManualSql:$ManualSql
 }
 
@@ -121,6 +122,7 @@ function Get-DockerFailure([string]$Text) {
         'sudo: (command )?not found' { return 'sudo-missing' }
         '(permission denied|access is denied).*(docker|socket)|docker\.sock.*permission denied' { return 'docker-socket-permission-denied' }
         'no such (container|object)' { return 'container-not-found' }
+        '(?m)^(log-directory-unavailable|unsafe-log-file|unreadable-log-file|log-file-not-found)\r?$' { return $Matches[1] }
         'client version .*too (old|new)|minimum supported api version' { return 'docker-api-version' }
         'logging driver does not support reading' { return 'docker-logs-unsupported' }
         'docker\.sock.*no such file or directory' { return 'docker-socket-missing' }
@@ -152,7 +154,7 @@ function Invoke-RemoteInput($Remote, [string[]]$Fields) {
     return $Remote.Result
 }
 
-function Invoke-ServerTransport($Settings, [string]$Line, [switch]$Probe, [switch]$Change, [switch]$ManualSql) {
+function Invoke-ServerTransport($Settings, [string]$Line, [switch]$Probe, [switch]$Change, [switch]$ManualSql, $SqlRead) {
     Import-SshTransport
     $expected = if ($Probe) { '' } else { $Settings.HOSTKEY }
     $pin = [ServerWorkflow.Pin]::new($expected)
@@ -167,7 +169,9 @@ function Invoke-ServerTransport($Settings, [string]$Line, [switch]$Probe, [switc
         try {
             $remote.CommandTimeout = [TimeSpan]::FromSeconds(45)
             $sent = $true
-            if ($ManualSql) {
+            if ($SqlRead -and $SqlRead.mode -cne 'containers') {
+                $output = Invoke-RemoteInput $remote @($SqlRead.user, $SqlRead.password, $SqlRead.database, $SqlRead.batch)
+            } elseif ($ManualSql) {
                 if ($Change -or $Probe -or $env:CODEX_THREAD_ID -or [Console]::IsInputRedirected) { throw 'interactive-only' }
                 $output = Invoke-ManualSqlInput $remote
             } elseif ($Line.StartsWith("/usr/bin/sudo -k -S -p '' -- ", [StringComparison]::Ordinal)) {
@@ -180,6 +184,7 @@ function Invoke-ServerTransport($Settings, [string]$Line, [switch]$Probe, [switc
             }
             if ($null -eq $remote.ExitStatus) { throw 'unknown-exit-status' }
             if ($remote.ExitStatus -ne 0) {
+                if ($SqlRead -and $SqlRead.mode -cne 'containers') { return Get-SqlReadFailure $remote.ExitStatus $remote.Error }
                 $failure = @{status='failed'; exitCode=$remote.ExitStatus}
                 if ($ManualSql) {
                     $failure.code = if ($remote.ExitStatus -eq 127) { 'sqlcmd-missing' } else { 'sql-memory-failed' }
@@ -192,6 +197,12 @@ function Invoke-ServerTransport($Settings, [string]$Line, [switch]$Probe, [switc
             }
             if ($Change) { return @{status='completed'} }
             if ($ManualSql) { return ConvertFrom-SqlMemoryOutput $output }
+            # Разбираем служебные записи до маскирования, иначе номер порта может изменить ID или hex имени.
+            if ($SqlRead -and $SqlRead.mode -cne 'query') {
+                try { return ConvertFrom-SqlInventory $SqlRead.mode $output }
+                catch { return @{status='failed'; code='invalid-sql-inventory'} }
+            }
+            if ($SqlRead) { $output = Protect-Output $output $SqlRead }
             $output = Protect-Output $output $Settings
             $limit = 32768
             return @{status='ok'; truncated=($output.Length -gt $limit); output=$output.Substring(0,[Math]::Min($limit,$output.Length))}

@@ -1,3 +1,71 @@
+function Get-ContainerFileLogLine([string]$Docker, [string]$Name, [int]$Lines, [string]$LogDate, [string]$LogMatch, [int]$LogAfter) {
+    $day = [datetime]::MinValue
+    if ($LogDate -cnotmatch '\A[0-9]{8}\z' -or
+        ![datetime]::TryParseExact($LogDate, 'yyyyMMdd', [cultureinfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::None, [ref]$day)) { throw 'invalid-log-date' }
+    if ($LogMatch -cnotmatch '\A[a-zA-Z0-9 .:_-]{0,80}\z') { throw 'invalid-log-match' }
+    if ($LogAfter -lt 0 -or $LogAfter -gt 100 -or ($LogAfter -and !$LogMatch)) { throw 'invalid-log-context' }
+
+    # Pin the physical directory. Only the daily Serilog file and numbered rolls are eligible.
+    $script = @'
+cd -P /app/Logs && test "$(pwd -P)" = /app/Logs || { echo log-directory-unavailable >&2; exit 1; }
+day=$1; limit=$2; needle=$3; after=$4; program=$5
+shift 5
+for f in "log_$day.txt" "log_$day"_[0-9][0-9][0-9].txt; do
+    if test -L "$f"; then echo unsafe-log-file >&2; exit 1; fi
+    if ! test -e "$f"; then continue; fi
+    if ! test -f "$f" || ! test -r "$f"; then echo unreadable-log-file >&2; exit 1; fi
+    set -- "$@" "$f"
+done
+test "$#" -gt 0 || { echo log-file-not-found >&2; exit 1; }
+exec awk -v limit="$limit" -v needle="$needle" -v after="$after" "$program" "$@"
+'@
+    $select = @'
+BEGIN { needle = tolower(needle) }
+needle == "" || index(tolower($0), needle) { through = NR + after }
+NR <= through { rows[count % limit] = length($0) > 4096 ? substr($0, 1, 4096) " [truncated]" : $0; count++ }
+END { for (i = count > limit ? count - limit : 0; i < count; i++) print rows[i % limit] }
+'@
+    return "$Docker exec $Name sh -ec '$script' sh $LogDate $Lines '$LogMatch' $LogAfter '$select'".Replace([string][char]13, '')
+}
+
+function Get-WpfReleaseStatusLine([string]$Docker, [string]$Name) {
+    $script = @'
+export LC_ALL=C
+root=/app/WpfReleases
+cd -P "$root" && test "$(pwd -P)" = "$root" && test -r . && test -x . || { echo directoryAccess=unavailable; exit 0; }
+if test -w .; then echo directoryAccess=writable; else echo directoryAccess=read-only; fi
+is_version() {
+    case "$1" in ""|*[!0-9.]*) return 1;; esac
+    printf "%s\n" "$1" | grep -Eq "^[0-9]{1,10}\.[0-9]{1,10}\.[0-9]{1,10}$"
+}
+file_state() {
+    if test -L "$1"; then echo symlink
+    elif ! test -e "$1"; then echo missing
+    elif ! test -f "$1" || ! test -r "$1"; then echo unavailable
+    elif ! test -s "$1"; then echo empty
+    else echo readable; fi
+}
+count=0
+for d in [0-9]*; do
+    if is_version "$d" && ! test -L "$d" && test -d "$d"; then count=$((count+1)); fi
+done
+echo "versionDirectories=$count"
+state=$(file_state current)
+if test "$state" != readable; then echo "current=$state"; exit 0; fi
+test "$(wc -c < current)" -le 64 || { echo current=invalid; exit 0; }
+v=$(head -c 64 current)
+is_version "$v" || { echo current=invalid; exit 0; }
+echo "current=$v"
+if test -L "$v" || ! test -d "$v" || ! test -x "$v"; then echo versionDirectory=unavailable; exit 0; fi
+echo "manifest=$(file_state "$v/releases.stable.json")"
+echo "stablePackage=$(file_state "$v/AquaByte.AutoOrder-$v-stable-full.nupkg")"
+echo "package=$(file_state "$v/AquaByte.AutoOrder-$v-full.nupkg")"
+echo "installer=$(file_state "$v/AutoOrder-Setup.exe")"
+'@
+    return "$Docker exec $Name sh -ec '$script'".Replace([string][char]13, '')
+}
+
 function Get-JournalStatusLine {
     # Only emit size directives in configuration order, never the complete host configuration.
     return @'

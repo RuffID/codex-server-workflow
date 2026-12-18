@@ -1,7 +1,7 @@
 #requires -Version 7.5
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-foreach ($file in 'Projects','Connection','Storage','Operations','Workflow') { . "$PSScriptRoot/../client/$file.ps1" }
+foreach ($file in 'Projects','Connection','Storage','SqlRead/SqlRead','Operations','Workflow') { . "$PSScriptRoot/../client/$file.ps1" }
 
 $count = 0
 function Assert-True([bool]$Value, [string]$Label) {
@@ -50,6 +50,50 @@ try {
     Assert-Blocked { Get-RemoteLine 'ServiceLogs' "name`n" 1 } 'invalid-target-name'
     Assert-Blocked { Get-RemoteLine 'RestartContainer' '--all' 1 } 'invalid-target-name'
     Assert-Blocked { Get-RemoteLine 'ContainerLogs' 'web' 501 } 'invalid-line-count'
+    foreach ($badName in '', '--all', 'web;id', "web`n") {
+        Assert-Blocked { Get-RemoteLine ContainerMounts $badName 100 } 'invalid-target-name'
+        Assert-Blocked { Get-RemoteLine WpfReleaseStatus $badName 100 } 'invalid-target-name'
+        Assert-Blocked { Get-RemoteLine VolumeCreatedAt $badName 100 } 'invalid-target-name'
+        Assert-Blocked { Get-RemoteLine VolumeEvents $badName 100 } 'invalid-target-name'
+    }
+    $created = Get-RemoteLine VolumeCreatedAt app-data 100
+    Assert-True ($created -ceq "docker --host unix:///var/run/docker.sock volume inspect --format '{{.CreatedAt}}' app-data") 'only volume creation time'
+    $events = Get-RemoteLine VolumeEvents app-data 100
+    Assert-True ($events.Contains('events --since 336h --until "$(date -u +%s)" --filter type=volume --filter volume=app-data --format ') -and
+        $events.Contains('{{.Time}} {{.Action}}') -and $events.Contains('.Actor.Attributes.destination') -and
+        $events.Contains('.Actor.Attributes.container') -and $events -notmatch 'sudo|\.Labels|\.Options|\.Mountpoint') 'bounded volume events without configuration'
+    $mounts = Get-RemoteLine ContainerMounts web 100
+    Assert-True ($mounts.StartsWith("docker --host unix:///var/run/docker.sock inspect --type container --format '{{range .Mounts}}") -and
+        $mounts.EndsWith("{{else}}no-mounts{{end}}' web")) 'mounts of one container only'
+    Assert-True ($mounts.Contains('{{.Type}}') -and $mounts.Contains('{{json .Name}}') -and
+        $mounts.Contains('{{json .Destination}}') -and $mounts.Contains('{{println .RW}}') -and
+        $mounts -notmatch '\.(Config|Source|HostConfig|Env)\b') 'mount metadata without host paths or environment'
+    $release = Get-RemoteLine WpfReleaseStatus web 100
+    Assert-True ($release.Contains("exec web sh -ec '") -and $release.Contains('root=/app/WpfReleases') -and
+        $release.Contains('test "$(pwd -P)" = "$root"') -and $release.Contains('test -L "$1"') -and
+        $release.Contains('test -L "$v"') -and $release.Contains('is_version "$v"') -and
+        $release.Contains('head -c 64 current')) 'fixed release root and bounded version pointer'
+    Assert-True ($release.Contains('$v/releases.stable.json') -and $release.Contains('$v-stable-full.nupkg') -and
+        $release.Contains('$v-full.nupkg') -and $release.Contains('$v/AutoOrder-Setup.exe') -and
+        $release -notmatch 'sudo|/app/Config|\b(rm|mv|touch|chmod|chown|eval)\b') 'release file status only'
+    $files = Get-RemoteLine ContainerFileLogs web 40 -LogDate 20261218 -LogMatch 'scheduled run' -LogAfter 5
+    Assert-True ($files.Contains('exec web sh -ec') -and $files.Contains('cd -P /app/Logs') -and
+        $files.Contains('test -L "$f"') -and $files.Contains('log_$day"_[0-9][0-9][0-9].txt') -and
+        $files.Contains("sh 20261218 40 'scheduled run' 5") -and $files.Contains('index(tolower($0), needle)')) 'fixed log paths and literal filtering'
+    Assert-Blocked { Get-RemoteLine ContainerFileLogs 'web;id' 10 -LogDate 20261218 } 'invalid-target-name'
+    Assert-Blocked { Get-RemoteLine ContainerFileLogs web 0 -LogDate 20261218 } 'invalid-line-count'
+    foreach ($badDate in '','20260229','../file','20261218;id') {
+        Assert-Blocked { Get-RemoteLine ContainerFileLogs web 10 -LogDate $badDate } 'invalid-log-date'
+    }
+    Assert-Blocked { Get-RemoteLine ContainerFileLogs web 10 -LogDate 20261218 -LogMatch "a'b" } 'invalid-log-match'
+    Assert-Blocked { Get-RemoteLine ContainerFileLogs web 10 -LogDate 20261218 -LogAfter 1 } 'invalid-log-context'
+    Assert-Blocked { Get-RemoteLine ContainerFileLogs web 10 -LogDate 20261218 -LogMatch abc -LogAfter 101 } 'invalid-log-context'
+    Assert-True ((Get-DockerFailure 'log-file-not-found') -ceq 'log-file-not-found') 'file absent is distinct from empty matches'
+    $window = Get-RemoteLine ContainerLogs web 10 -UntilUtc '2026-01-01T00:00:15Z'
+    Assert-True ($window.EndsWith('--since 2025-12-31T23:59:15Z --until 2026-01-01T00:00:15Z web 2>&1')) 'historical minute crosses date boundary'
+    foreach ($badTime in '2026-12-18T25:00:00Z','2026-12-18T01:06:00Z;id') {
+        Assert-Blocked { Get-RemoteLine ContainerLogs web 10 -UntilUtc $badTime } 'invalid-log-cutoff'
+    }
     Assert-Blocked { Get-RemoteLine 'Shell' 'x' 1 } 'unexpected-target-name'
     $backup = 'backup_Example_2026.12.17_100630.bak'
     $another = 'backup_Example_2026.12.17_100631.bak'
@@ -133,9 +177,10 @@ try {
     $probes = 0
     $presented = $firstKey
     function Get-JiraRegistry { return $script:jira }
+    function Read-RegistryFile($File) { return $script:local }
     function Get-SettingNames { return $script:names }
     function Get-ConnectionSettings($Target,[switch]$Probe) { return $script:sample }
-    function Invoke-ServerTransport($Settings,$Line,[switch]$Probe,[switch]$Change,[switch]$ManualSql) {
+    function Invoke-ServerTransport($Settings,$Line,[switch]$Probe,[switch]$Change,[switch]$ManualSql,$SqlRead) {
         if ($Probe) {
             $script:probes++
             if (!$script:presented) { return @{status='ssh-failed'} }
@@ -143,6 +188,21 @@ try {
         }
         if ($Settings.HOSTKEY -cne $script:presented) { return @{status='host-key-mismatch'} }
         $script:calls++
+        if ($SqlRead) {
+            $script:sqlSteps.Add($SqlRead.mode)
+            if ($SqlRead.mode -ceq 'containers') {
+                Assert-True ($Line.Contains('ps --no-trunc --filter status=running') -and !$SqlRead.ContainsKey('password')) 'running only without credentials'
+                return ConvertFrom-SqlInventory containers $script:containerRows
+            }
+            if ($SqlRead.mode -ceq 'databases') {
+                Assert-True ($SqlRead.database -ceq 'master' -and $SqlRead.batch.Contains('HAS_DBACCESS(name) = 1') -and
+                    $SqlRead.batch.Contains('database_id > 4 AND state = 0') -and !$SqlRead.batch.Contains('sp_executesql')) 'fixed catalog lookup'
+                $script:catalogLine = $Line
+                if ($script:catalogFailure) { return @{status='failed';code='sql-read-failed'} }
+                return ConvertFrom-SqlInventory databases $script:catalogRows
+            }
+            $script:sqlInput = $SqlRead
+        }
         if ($Change) { throw 'simulated-timeout' }
         return @{status='ok'; line=$Line}
     }
@@ -150,6 +210,9 @@ try {
     Assert-True ((Invoke-Workflow Resolve -RepositoryPath 'D:/Work/Repo').status -eq 'select-server') 'no automatic selection'
     Assert-True ((Invoke-Workflow Resolve -RepositoryPath 'D:/Work/Repo/Child').status -eq 'select-project') 'multiple projects'
     Assert-Blocked { Invoke-Workflow Read @params -Action Containers } 'read-approval-required'
+    Assert-Blocked { Invoke-Workflow Read @params -Action ContainerFileLogs -Name web -LogDate 20261218 } 'read-approval-required'
+    Assert-Blocked { Invoke-Workflow Read @params -Action ContainerLogs -Name web -LogDate 20261218 -ReadApproved } 'unexpected-log-parameters'
+    Assert-Blocked { Invoke-Workflow Prepare @params -Action RestartContainer -Name web -UntilUtc '2026-12-18T00:00:00Z' } 'unexpected-log-cutoff'
     Assert-Blocked { Invoke-Workflow Fingerprint @params } 'read-approval-required'
     Assert-Blocked { Invoke-Workflow Read @params -ReadApproved -Action RestartService -Name nginx } 'unsupported-read'
     Assert-Blocked { Invoke-Workflow Execute @params -Action RestartService -Name nginx } 'confirmation-required'
@@ -162,7 +225,7 @@ try {
     Assert-Blocked { Invoke-Workflow Read @params -Action JournalStatus -ReadApproved -JournalMiB 512 } 'unexpected-journal-size'
     Assert-Blocked { Invoke-Workflow Prepare @params -Action RestartService -Name systemd-journald -JournalMiB 512 } 'unexpected-journal-size'
     Assert-Blocked { Invoke-Workflow Execute @params -Action VacuumJournal -JournalMiB 512 } 'confirmation-required'
-    foreach ($action in 'DiskUsage','DockerDisk','DockerImages','BackupFiles','SqlMemoryLimits','ContainerMemory') {
+    foreach ($action in 'DiskUsage','DockerDisk','DockerImages','BackupFiles','SqlMemoryLimits','ContainerMemory','ContainerMounts','WpfReleaseStatus','VolumeCreatedAt','VolumeEvents') {
         Assert-Blocked { Invoke-Workflow Read @params -Action $action } 'read-approval-required'
     }
     Assert-Blocked { Invoke-Workflow Read @params -Action BackupFiles -Name db -BackupFiles $backup -ReadApproved } 'unexpected-backup-files'
@@ -253,6 +316,166 @@ try {
     Assert-True ((Invoke-ChangeStep @journal -JournalMiB 512 -OperationId $limitId -Confirmed $true).status -eq 'unknown') 'lost configuration response'
     Assert-Blocked { Invoke-ChangeStep @journal -JournalMiB 512 -OperationId $limitId -Confirmed $true } 'no-pending-operation'
     Assert-True ($calls -eq 6) 'journal changes sent once each'
+    $beforeSqlCalls = $calls
+    $beforeSqlProbes = $probes
+    $sqlSteps = [Collections.Generic.List[string]]::new()
+    $sqlValues = @{}
+    function Get-SqlSetting($Name) { return $script:sqlValues[$Name] }
+    $setup = Invoke-Workflow SqlSetup @params
+    Assert-True ($setup.login -ceq 'codex_ro_ABC_DEFAULT' -and $setup.setupSql.Contains('CONNECT ANY DATABASE') -and
+        $setup.setupSql.Contains('SELECT ALL USER SECURABLES') -and !$setup.setupSql.Contains('CREATE USER') -and
+        $setup.setupSql.Contains('<QUOTED_PASSWORD>')) 'one reader per server without a database registry'
+    $prod = Invoke-Workflow SqlSetup -RepositoryPath 'D:/Work/Repo' -Project ABC -Server PROD
+    Assert-True ($prod.userVariable -ceq 'ABC_PROD_SQL_USER' -and $prod.login -cne $setup.login) 'server credential isolation'
+    Assert-Blocked { Invoke-Workflow SqlRead @params -Database MAIN -SqlReadApproved } 'read-approval-required'
+    Assert-Blocked { Invoke-Workflow SqlRead @params -Database MAIN -ReadApproved } 'sql-read-approval-required'
+    Assert-Blocked { Invoke-Workflow Read @params -Action Uptime -SqlReadApproved } 'unexpected-sql-parameters'
+    Assert-Blocked { Invoke-Workflow SqlSetup @params -Query 'SELECT 1' } 'unexpected-sql-parameters'
+    $approved = @{ReadApproved=$true;SqlReadApproved=$true}
+    Assert-Blocked { Invoke-Workflow SqlSetup @params -Database MAIN } 'unexpected-sql-parameters'
+    Assert-Blocked { Invoke-Workflow SqlList @params -ReadApproved } 'sql-read-approval-required'
+    Assert-Blocked { Invoke-Workflow SqlList @params -SqlReadApproved } 'read-approval-required'
+    Assert-Blocked { Invoke-Workflow SqlList @params @approved -Query 'SELECT 1' } 'unexpected-sql-parameters'
+    Assert-Blocked { Invoke-Workflow Read @params -Container sql -ReadApproved } 'unexpected-sql-parameters'
+    Assert-Blocked { Invoke-Workflow SqlRead @params @approved -Container 'sql;id' } 'invalid-sql-container'
+    Assert-Blocked { Invoke-Workflow SqlRead @params @approved -Database ' ' } 'invalid-sql-database'
+    Assert-Blocked { Invoke-Workflow SqlRead @params @approved -Name other } 'unexpected-sql-parameters'
+    $missing = Invoke-Workflow SqlRead @params @approved -Query 'SELECT 1'
+    Assert-True ($missing.status -ceq 'missing-settings' -and ($missing.missing -join ',') -ceq
+        'ABC_DEFAULT_SQL_USER,ABC_DEFAULT_SQL_PASSWORD') 'only missing SQL names'
+    $sqlValues[$setup.userVariable] = $setup.login
+    $sqlValues[$setup.passwordVariable] = "test`nsecret"
+    Assert-Blocked { Invoke-Workflow SqlRead @params @approved -Database MAIN -Query 'SELECT 1' } 'invalid-sql-password'
+    $sqlValues[$setup.passwordVariable] = '  '
+    $missing = Invoke-Workflow SqlRead @params @approved -Database MAIN -Query 'SELECT 1'
+    Assert-True ($missing.missing.Count -eq 1 -and $missing.missing[0] -ceq $setup.passwordVariable) 'blank password'
+    $sqlValues[$setup.passwordVariable] = 'test-secret'
+    $sqlValues[$setup.userVariable] = 'sa'
+    Assert-Blocked { Invoke-Workflow SqlRead @params @approved -Database MAIN -Query 'SELECT 1' } 'sql-reader-login-required'
+    $sqlValues[$setup.userVariable] = $setup.login
+    $other = Invoke-Workflow SqlList -RepositoryPath 'D:/Work/Repo' -Project ABC -Server PROD @approved
+    Assert-True ($other.status -ceq 'missing-settings' -and $other.missing[0] -ceq 'ABC_PROD_SQL_USER') 'no credential fallback'
+    foreach ($sql in @(
+        '', 'DELETE FROM dbo.T', 'EXEC p', 'UPDATE t SET x = 1', 'SELECT 1; SELECT 2', 'SELECT FROM',
+        'SELECT * INTO dbo.Copy FROM dbo.T', 'WITH c AS (SELECT 1 AS x) DELETE FROM c',
+        'SELECT NEXT VALUE FOR dbo.s', 'SELECT * FROM Other.dbo.T', 'SELECT * FROM [Other]..[T]',
+        'SELECT OBJECT_ID(''other.dbo.Orders'')', 'SELECT OBJECT_NAME(42,1)', 'SELECT DB_NAME(1)',
+        'SELECT * FROM dbo.T WITH (TABLOCKX)', 'SELECT * FROM dbo.T FOR UPDATE',
+        'SELECT * FROM (DELETE FROM dbo.T OUTPUT deleted.Id) d', 'SELECT * FROM srv.db.dbo.t',
+        'SELECT * FROM (SELECT * FROM Other.dbo.T) q', 'SELECT dbo.MyFunction(1)',
+        'SELECT * FROM t WITH (UPDLOCK)', 'SELECT * FROM OPENQUERY(remote, ''select 1'')',
+        'SELECT * FROM OPENROWSET(BULK ''file'', SINGLE_BLOB) t', 'SELECT * FROM sys.fn_my_permissions(NULL, ''DATABASE'')',
+        'SELECT @a = 1', 'SELECT 1 OPTION (RECOMPILE)', 'SELECT 1 -- comment', 'SELECT 1 /* more */',
+        "SELECT 1`nGO`nSELECT 2", "SELECT 1`nGO", "SELECT 1`n!! whoami", "SELECT 1`n:r test.sql"
+    )) {
+        Assert-Blocked { Invoke-Workflow SqlRead @params @approved -Database MAIN -Query $sql } 'unsupported-sql-query'
+    }
+    Assert-True ($calls -eq $beforeSqlCalls -and $probes -eq $beforeSqlProbes) 'no SSH for setup, missing credentials or rejected SQL'
+    foreach ($sql in @(
+        'SELECT 1', 'SELECT TOP (10) * FROM [dbo].[Orders] ORDER BY Id DESC;',
+        'WITH c AS (SELECT Id FROM dbo.T) SELECT a.Id, COUNT(*) AS n FROM c a JOIN dbo.B b ON a.Id=b.Id GROUP BY a.Id HAVING COUNT(*) > 1',
+        'SELECT name FROM sys.tables WHERE object_id IN (SELECT object_id FROM sys.columns)',
+        'SELECT * FROM INFORMATION_SCHEMA.COLUMNS', 'SELECT N''Привет'' AS [Текст]', 'SELECT GETUTCDATE()',
+        'SELECT name FROM sys.columns WHERE object_id=OBJECT_ID(N''dbo.T'')',
+        'SELECT CASE WHEN x IS NULL THEN 0 ELSE 1 END AS n FROM dbo.T',
+        'SELECT DATEADD(day, -1, GETDATE())'
+    )) {
+        Assert-True ([ServerWorkflow.ReadQuery]::IsAllowed($sql)) "read syntax $sql"
+    }
+    $sql = "SELECT N'данные`n!! whoami`nGO`n:r test.sql'"
+    $id = 'a' * 64
+    $secondId = 'b' * 64
+    $catalogFailure = $false
+    $shopHex = [Convert]::ToHexString([Text.Encoding]::Unicode.GetBytes('Shop'))
+    $logHex = [Convert]::ToHexString([Text.Encoding]::Unicode.GetBytes('Журнал 2'))
+    $catalogRows = "DB:$shopHex`nEND`n"
+    $containerRows = "$secondId|fake|mcr.microsoft.com/mssql/server-copy:latest"
+    Assert-Blocked { Invoke-Workflow SqlRead @params @approved -Query 'SELECT 1' } 'no-sql-containers'
+    $containerRows += "`n$id|mssql|mcr.microsoft.com/mssql/server:2022-latest"
+    $read = Invoke-Workflow SqlRead @params @approved -Query $sql
+    Assert-True ($read.container -ceq 'mssql' -and $read.database -ceq 'Shop' -and
+        ($sqlSteps -join ',') -ceq 'containers,containers,databases,query') 'single instance and database automatic'
+    Assert-True ($catalogLine.Contains("exec -i $id sh") -and $read.line.Contains("exec -i $id sh") -and $read.line.Contains('-t 15') -and
+        $read.line -notmatch 'sudo|test-secret|codex_ro_|whoami|Shop') 'fixed SQL shell command'
+    Assert-True ($sqlInput.database -ceq 'Shop' -and $sqlInput.batch.Contains('SET ROWCOUNT 500') -and
+        $sqlInput.batch.Contains('db_denydatawriter') -and !$sqlInput.batch.Contains('whoami') -and
+        $sqlInput.batch.Contains([Convert]::ToHexString([Text.Encoding]::Unicode.GetBytes($sql)))) 'Unicode input isolated from sqlcmd'
+    Assert-True ((Protect-Output 'test-secret' $sqlInput) -ceq '[hidden]') 'SQL output masking'
+    Assert-True ($sqlInput.batch.Contains([Convert]::ToHexString([Text.Encoding]::Unicode.GetBytes($setup.login))) -and
+        $sqlInput.batch.Contains([Convert]::ToHexString([Text.Encoding]::Unicode.GetBytes('Shop')))) 'check actual login and database'
+    Assert-True ($sqlInput.batch.IndexOf('sys.database_permissions') -ge 0 -and $sqlInput.batch.IndexOf('THROW 51000') -ge 0 -and
+        $sqlInput.batch.IndexOf('THROW 51000') -lt $sqlInput.batch.IndexOf('EXEC sys.sp_executesql')) 'privilege guard precedes read'
+    $guardSql = $sqlInput.batch -replace '\s+', ' '
+    $grantFilter = "FROM sys.database_permissions WHERE grantee_principal_id = USER_ID() AND state IN ('G','W') " +
+        "AND permission_name NOT IN ('CONNECT','SELECT') " +
+        "AND NOT (state = 'G' AND class_desc = 'DATABASE' AND permission_name IN " +
+        "('VIEW ANY COLUMN ENCRYPTION KEY DEFINITION','VIEW ANY COLUMN MASTER KEY DEFINITION')) ORDER BY permission_name;"
+    Assert-True ($guardSql.Contains($grantFilter)) 'only ordinary database grants for the two key metadata permissions are exempt'
+    Assert-True ($guardSql.Contains("WHERE permission_name IN ('CONTROL','ALTER','EXECUTE','INSERT','UPDATE','DELETE','CREATE TABLE','ALTER ANY ROLE') ORDER BY permission_name;")) 'effective write and control permissions still blocked'
+    Assert-True ($guardSql.Contains("WHERE permission_name NOT IN ('CONNECT SQL','VIEW ANY DATABASE','CONNECT ANY DATABASE','SELECT ALL USER SECURABLES') ORDER BY permission_name;")) 'server permissions remain restricted'
+    $checks = @(
+        'login-mismatch','database-mismatch','sysadmin','server-role','missing-select-all',
+        'missing-connect-any','server-permission','system-database','database-owner',
+        'database-role','database-grant','database-permission'
+    )
+    $catalogBatch = New-SqlBatch $setup.login 'master' '' -ListOnly
+    foreach ($check in $checks) {
+        $marker = "Invalid reader permissions [$check]"
+        $position = $sqlInput.batch.IndexOf($marker)
+        Assert-True ($position -ge 0 -and $position -lt $sqlInput.batch.IndexOf('EXEC sys.sp_executesql')) "guard before query $check"
+        Assert-True ($catalogBatch.Contains($marker) -eq ($checks.IndexOf($check) -lt 7)) "catalog guard scope $check"
+        $failure = Get-SqlReadFailure 1 "Msg 51000, State 1`r`n$marker`r`ntest-secret"
+        Assert-True ($failure.code -ceq 'sql-reader-permissions' -and $failure.reason -ceq $check -and
+            ($failure | ConvertTo-Json) -notmatch 'test-secret') "safe permission reason $check"
+    }
+    $failure = Get-SqlReadFailure 1 'Invalid reader permissions [database-permission] [EXECUTE] test-secret'
+    Assert-True ($failure.reason -ceq 'database-permission' -and $failure.permission -ceq 'EXECUTE' -and
+        ($failure | ConvertTo-Json) -notmatch 'test-secret') 'effective permission identified'
+    $failure = Get-SqlReadFailure 1 'Invalid reader permissions [database-grant] [SENSITIVE]'
+    Assert-True (!$failure.ContainsKey('permission') -and $failure.reason -ceq 'database-grant') 'unknown permission redacted'
+    $failure = Get-SqlReadFailure 1 'Invalid reader permissions [database-grant] [VIEW ANY COLUMN ENCRYPTION KEY DEFINITION]'
+    Assert-True ($failure.reason -ceq 'database-grant' -and
+        $failure.permission -ceq 'VIEW ANY COLUMN ENCRYPTION KEY DEFINITION') 'column key metadata grant identified'
+    $failure = Get-SqlReadFailure 1 'Invalid reader permissions [test-secret]'
+    Assert-True (!$failure.ContainsKey('reason') -and ($failure | ConvertTo-Json) -notmatch 'test-secret') 'unknown reason redacted'
+    $failure = Get-SqlReadFailure 1 'Invalid reader permissions test-secret'
+    Assert-True ($failure.code -ceq 'sql-reader-permissions' -and ($failure | ConvertTo-Json) -notmatch 'test-secret') 'SQL failure redaction'
+    Assert-True ((Get-SqlReadFailure 127 '').code -ceq 'sqlcmd-missing') 'missing sqlcmd'
+    Assert-True ((Get-SqlReadFailure 1 'sensitive').code -ceq 'sql-read-failed') 'generic failure'
+    $sqlSteps.Clear()
+    $containerRows += "`n$secondId|mssql-new|mcr.microsoft.com/mssql/server:2019-latest"
+    $selection = Invoke-Workflow SqlRead @params @approved -Query 'SELECT 1'
+    Assert-True ($selection.status -ceq 'select-container' -and ($selection.containers -join ',') -ceq 'mssql,mssql-new') 'choose running instance'
+    Assert-Blocked { Invoke-Workflow SqlList @params @approved -Container fake } 'sql-container-unavailable'
+    Assert-True (($sqlSteps -join ',') -ceq 'containers,containers') 'no credentials before container is selected'
+    $sqlSteps.Clear()
+    $catalogRows = "1> 2> DB:$shopHex`r`nDB:$logHex`r`nEND`r`n"
+    $selection = Invoke-Workflow SqlRead @params @approved -Container mssql-new -Query 'SELECT 1'
+    Assert-True ($selection.status -ceq 'select-database' -and $selection.databases.Count -eq 2 -and
+        $selection.databases -ccontains 'Журнал 2' -and ($sqlSteps -join ',') -ceq 'containers,databases') 'choose database before query'
+    $list = Invoke-Workflow SqlList @params @approved -Container mssql-new
+    Assert-True ($list.status -ceq 'ok' -and $list.databases.Count -eq 2 -and $sqlSteps -notcontains 'query') 'discovery only'
+    foreach ($badDb in 'master','missing','Shop; DROP TABLE t','shop') {
+        Assert-Blocked { Invoke-Workflow SqlRead @params @approved -Container mssql -Database $badDb -Query 'SELECT 1' } 'sql-database-unavailable'
+    }
+    Assert-True ($sqlSteps -notcontains 'query') 'no query on invalid selection'
+    $read = Invoke-Workflow SqlRead @params @approved -Container mssql-new -Database 'Журнал 2' -Query 'SELECT 1'
+    Assert-True ($read.line.Contains("exec -i $secondId sh") -and $sqlInput.database -ceq 'Журнал 2' -and
+        $sqlInput.user -ceq $setup.login -and $sqlInput.batch.Contains($logHex)) 'explicit instance and database'
+    $catalogRows = "DB:4B00650079007300`nDB:43006F0075006E007400`nEND"
+    $selection = Invoke-Workflow SqlRead @params @approved -Container mssql -Query 'SELECT 1'
+    Assert-True ($selection.status -ceq 'select-database' -and ($selection.databases -join ',') -ceq 'Count,Keys') 'database names cannot shadow dictionary properties'
+    $catalogRows = 'END'
+    Assert-Blocked { Invoke-Workflow SqlRead @params @approved -Container mssql -Query 'SELECT 1' } 'no-sql-databases'
+    Assert-Blocked { ConvertFrom-SqlInventory databases "DB:$shopHex" } 'incomplete-database-list'
+    Assert-Blocked { ConvertFrom-SqlInventory databases "DB:0A00`nEND" } 'invalid-database-list'
+    Assert-Blocked { ConvertFrom-SqlInventory databases "END`nDB:$shopHex" } 'invalid-database-list'
+    Assert-Blocked { ConvertFrom-SqlInventory containers 'malformed' } 'invalid-container-list'
+    Assert-Blocked { Get-SqlReadLine 'mssql;whoami' } 'invalid-sql-container'
+    $sqlSteps.Clear()
+    $catalogFailure = $true
+    $failedRead = Invoke-Workflow SqlRead @params @approved -Container mssql -Query 'SELECT 1'
+    Assert-True ($failedRead.status -ceq 'failed' -and ($sqlSteps -join ',') -ceq 'containers,databases') 'no retry on other container'
     Assert-True ((Get-DockerFailure 'sudo: a password is required') -eq 'sudo-password-required') 'noninteractive sudo'
     Assert-True ((Get-DockerFailure 'sample is not allowed to execute command') -eq 'sudo-denied') 'sudo policy'
     $attempts = [Collections.Generic.List[string]]::new()
@@ -267,12 +490,15 @@ try {
     $denied = Invoke-Workflow Read @params -ReadApproved -Action ContainerLogs -Name web -Lines 25
     Assert-True ($denied.usedSudo -and $attempts.Count -eq 2 -and $attempts[1] -ceq ('sudo -n -- ' + $attempts[0])) 'one identical privileged read'
     $attempts.Clear()
+    [void](Invoke-Workflow Read @params -ReadApproved -Action ContainerFileLogs -Name web -LogDate 20261218 -LogMatch 'scheduled run' -LogAfter 5 -Lines 40)
+    Assert-True ($attempts.Count -eq 1 -and $attempts[0] -ceq $files) 'file log read never elevates'
+    $attempts.Clear()
     [void](Invoke-Workflow Read @params -ReadApproved -Action Memory)
     Assert-True ($attempts.Count -eq 1) 'no elevation outside Docker'
     $attempts.Clear()
     [void](Invoke-Workflow Read @params -ReadApproved -Action JournalStatus)
     Assert-True ($attempts.Count -eq 1 -and $attempts[0] -ceq $journalStatus) 'journal read without elevation'
-    foreach ($action in 'DiskUsage','DockerDisk','DockerImages','BackupFiles','SqlMemoryLimits','ContainerMemory') {
+    foreach ($action in 'DiskUsage','DockerDisk','DockerImages','BackupFiles','SqlMemoryLimits','ContainerMemory','ContainerMounts','WpfReleaseStatus','VolumeCreatedAt','VolumeEvents') {
         $item = switch ($action) {
             'DiskUsage' { 'Var' }
             { $_ -in 'DockerDisk','DockerImages' } { '' }
@@ -309,6 +535,11 @@ try {
     Assert-True ([Text.Encoding]::UTF8.GetString($remote.Stream.ToArray()) -ceq ("sample-login`n" + 'sample-! $value' + "`n")) 'literal values on separate stdin lines'
     Assert-Blocked { Invoke-DockerSudoRead $remote "first`nsecond" } 'unsupported-sudo-password'
     Assert-True ((Get-DockerFailure 'sudo: 1 incorrect password attempt') -eq 'sudo-auth-failed') 'stop on sudo authentication failure'
+    function Invoke-PinnedTransport($Settings,$Line) {
+        return @{status='ok';output="one`ntwo`nthree`n";truncated=$false}
+    }
+    $minute = Invoke-Workflow Read @params -ReadApproved -Action ContainerLogs -Name web -UntilUtc '2026-12-18T01:06:45Z' -Lines 2
+    Assert-True ($minute.truncated -and $minute.output -ceq "one`ntwo") 'historical read signals omitted lines'
     "PASS $count offline checks"
 } finally {
     $tempRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))

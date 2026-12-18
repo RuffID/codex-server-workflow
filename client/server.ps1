@@ -5,8 +5,10 @@ param(
     [Parameter(Mandatory)][string]$RepositoryPath,
     [string]$Project, [string]$Server, [string]$Action,
     [string]$Name, [int]$Lines = 100, [string]$OperationId,
+    [string]$LogDate, [string]$LogMatch, [int]$LogAfter, [string]$UntilUtc,
     [string]$ExpectedFingerprint, [string]$BackupFiles, [int]$JournalMiB,
-    [switch]$ReadApproved, [switch]$Confirmed
+    [switch]$ReadApproved, [switch]$Confirmed,
+    [string]$Database, [string]$Query, [switch]$SqlReadApproved, [string]$Container
 )
 
 Set-StrictMode -Version Latest
@@ -17,6 +19,7 @@ try {
     . "$PSScriptRoot/Projects.ps1"
     . "$PSScriptRoot/Connection.ps1"
     . "$PSScriptRoot/Storage.ps1"
+    . "$PSScriptRoot/SqlRead/SqlRead.ps1"
     . "$PSScriptRoot/Operations.ps1"
     . "$PSScriptRoot/Workflow.ps1"
     $result = Invoke-Workflow @PSBoundParameters

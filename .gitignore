@@ -5,3 +5,6 @@
 /skills/server-workflow/references/local-client.json
 .vs/
 *.user
+/client/SqlRead/obj/
+/client/SqlRead/bin/
+/client/SqlRead/artifacts/

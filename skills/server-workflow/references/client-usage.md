@@ -1,6 +1,6 @@
 # Команды серверного клиента
 
-Windows, PowerShell 7.5+. В `clientRepositoryPath` проверь `config.json` и файлы `client/server.ps1`, `client/Projects.ps1`, `client/Workflow.ps1`, `client/Connection.ps1`, `client/Operations.ps1`, `client/Storage.ps1`. При первом использовании на другом компьютере пользователь создаёт локальный config.json со schemaVersion 1 и пустым массивом repositories. Зависимости SSH.NET перечислены в Connection.ps1. Не скачивай пакеты автоматически.
+Windows, PowerShell 7.5+. В `clientRepositoryPath` проверь `config.json` и файлы `client/server.ps1`, `client/Projects.ps1`, `client/Workflow.ps1`, `client/Connection.ps1`, `client/Operations.ps1`, `client/Storage.ps1`, `client/SqlRead/SqlRead.ps1`. При первом использовании на другом компьютере пользователь создаёт локальный config.json со schemaVersion 1 и пустым массивом repositories. Зависимости SSH.NET перечислены в Connection.ps1. Не скачивай пакеты автоматически.
 
 Примеры ниже используют демонстрационные параметры. Вызывай клиент в отдельном процессе. В каждой команде подставляй проверенный абсолютный путь и полный путь текущего рабочего репозитория.
 
@@ -60,6 +60,63 @@ pwsh -NoProfile -File $client -Command Read -RepositoryPath $repo -Project ABC -
 - При host-key-mismatch остановись, попроси владельца проверить причину смены. При ssh-failed не подбирай параметры, при ssh-dependency-missing сообщи о необходимости подготовить локальный кеш NuGet. Не обходи отказ.
 
 Для Containers, ContainerStats, ContainerState и ContainerLogs после docker-socket-permission-denied клиент повторяет ту же команду с `sudo -n --` и возвращает usedSudo. Только при sudo-password-required допускается одна автоматическая попытка через `/usr/bin/sudo -k -S` с паролем этой SSH-сессии через stdin. При sudo-auth-failed, sudo-terminal-required, sudo-denied или иной ошибке не повторяй попытки и не запрашивай пароль. Повышение не применяется к Prepare и Execute.
+
+## Чтение SQL Server
+
+### Настройка одного логина на сервер
+
+После Resolve вызови локальный SqlSetup для выбранного проекта и сервера. Он не подключается по SSH и не обращается к SQL Server.
+
+```powershell
+pwsh -NoProfile -File $client -Command SqlSetup -RepositoryPath $repo -Project ABC -Server PROD
+```
+
+При `status=setup` выдай пользователю полный `setupSql` отдельным блоком SQL. Администратор заменяет `<QUOTED_PASSWORD>` на новый пароль в одинарных кавычках, удваивает внутренние одинарные кавычки и выполняет пакет один раз на нужном экземпляре SQL Server. Права VIEW ANY DATABASE, CONNECT ANY DATABASE и SELECT ALL USER SECURABLES дают отдельному логину чтение пользовательских таблиц и представлений всех текущих и будущих баз этого экземпляра, включая базы других приложений. Не предлагай использовать sa, логин приложения или дополнительные права.
+
+После согласия на доступ, если требуется настройка, начни ответ с одного копируемого блока `powershell`. Подставь фактические `userVariable`, `login` и `passwordVariable` из SqlSetup. Не оставляй демонстрационные имена, заполнители и ссылки на переменные из сеанса агента. При первой настройке выдай обе команды. Если отсутствует только одно поле, выдай только его команду. Если также нужны переменные SSH, добавь их в тот же блок по [шаблонам SSH](#отсутствующие-настройки). Логин берётся из шаблона SqlSetup, не из окружения. Для DEFAULT сохраняется `_DEFAULT_`. Пароль пользователь вводит скрыто в локальном PowerShell без SQL-кавычек. Переменные Windows User доступны процессам текущего пользователя.
+
+```powershell
+[Environment]::SetEnvironmentVariable('ABC_PROD_SQL_USER', 'codex_ro_ABC_PROD', 'User')
+[Environment]::SetEnvironmentVariable('ABC_PROD_SQL_PASSWORD', (Read-Host 'Пароль SQL' -MaskInput), 'User')
+```
+
+### Выбор и чтение после согласования
+
+Проверь наличие `client/SqlRead/ReadQuery.cs` и `client/SqlRead/SqlRead.csproj`. Для пользовательского запроса требуется локальный ScriptDom. В контейнере нужен ODBC sqlcmd. Примеры независимы. Первый запрашивает список, второй читает при единственной цели, третий использует явно выбранные контейнер и базу.
+
+```powershell
+pwsh -NoProfile -File $client -Command SqlList -RepositoryPath $repo -Project ABC -Server PROD -ReadApproved -SqlReadApproved
+pwsh -NoProfile -File $client -Command SqlRead -RepositoryPath $repo -Project ABC -Server PROD -ReadApproved -SqlReadApproved -Query 'SELECT TOP (20) name FROM sys.tables ORDER BY name'
+pwsh -NoProfile -File $client -Command SqlRead -RepositoryPath $repo -Project ABC -Server PROD -Container mssql -Database 'Shop' -ReadApproved -SqlReadApproved -Query 'SELECT DB_NAME()'
+```
+
+Клиент проверяет реквизиты до SSH. Разбирай JSON и при ненулевом коде завершения. Не вставляй непроверенный текст из ответов в PowerShell или SQL. Имена передавай отдельными строковыми аргументами.
+
+- `select-container` возвращает `containers` до передачи SQL-реквизитов. После выбора повтори команду с `-Container`. Учитываются только запущенные контейнеры с именем образа `mcr.microsoft.com/mssql/server`. Используй только доверенные серверы. При `no-sql-containers` или `sql-container-unavailable` сообщи об отсутствии подходящей цели. Не запускай остановленный контейнер.
+- В выбранном экземпляре клиент выполняет фиксированный запрос к master. SqlList возвращает `container` и `databases`. SqlRead при `select-database` возвращает те же поля без чтения пользовательских данных. Сохрани выбранный `-Container` и добавь `-Database` с фактическим именем в точном регистре. При `no-sql-databases` или `sql-database-unavailable` остановись. Не заменяй явно указанную цель единственной оставшейся.
+- При `status=ok` для SqlRead учитывай фактические `container` и `database` при последующих запросах. Не отправляй одни и те же реквизиты в другой контейнер после ошибки входа.
+
+- При `missing-settings` сразу выдай в одном блоке PowerShell команды для полей из `missing`. Для SSH используй [шаблоны SSH](#отсутствующие-настройки), для SQL — [шаблон SQL](#настройка-одного-логина-на-сервер) с данными локального SqlSetup. Если пользователь уже сообщил о недостающих доступах, не вызывай сетевую команду для получения этой ошибки. До подтверждения настройки остановись.
+- При `sql-reader-login-required`, `invalid-sql-password` или `sql-reader-permissions` остановись и попроси пользователя проверить соответствие настройке. При `sql-parser-missing` дай пользователю команду `dotnet restore .\client\SqlRead\SqlRead.csproj --source https://api.nuget.org/v3/index.json` из корня клиента. При `sqlcmd-missing` или `sql-read-failed` сообщи код, не обходи отказ.
+- При `unsupported-sql-query` проверь синтаксис. Поддерживаются SELECT, CTE, JOIN, подзапросы, группировки и разрешённые функции. Исключи комментарии, GO, SELECT INTO, подсказки блокировки, обращения к другим базам и любые изменения.
+- Лимиты составляют 8 000 символов, 2 048 токенов, 32 уровня скобок, 15 секунд и 500 строк. Длинные значения могут сокращаться до 256 символов. `truncated` отражает только ограничение общего вывода в 32 768 символов. Для количества строк используй COUNT, для страниц — стабильную сортировку.
+
+### Отказ проверки прав
+
+При `sql-reader-permissions` клиент блокирует чтение. Поле `reason` указывает первую не пройденную проверку. Если для неё известно безопасное название разрешения, клиент добавляет `permission`. Отсутствие поля не означает, что проверка пройдена. При отсутствии `reason` сообщи только код ошибки.
+
+| reason | Что проверить администратору |
+| --- | --- |
+| `login-mismatch` / `database-mismatch` | Фактический логин или база отличаются от ожидаемых. |
+| `sysadmin` / `server-role` | Клиент не подтвердил отсутствие sysadmin или обнаружил членство в серверной роли. |
+| `missing-select-all` / `missing-connect-any` | Не подтверждено право SELECT ALL USER SECURABLES или CONNECT ANY DATABASE соответственно. |
+| `server-permission` | Обнаружено серверное разрешение вне допустимого списка. |
+| `system-database` / `database-owner` | Выбрана системная база или запрос выполняется от dbo. |
+| `database-role` | Роль базы отсутствует в допустимом списке. |
+| `database-grant` | В sys.database_permissions для текущего USER_ID() есть разрешение вне допустимого списка. |
+| `database-permission` | Обнаружено запрещённое действующее разрешение на уровне базы. |
+
+Помимо CONNECT и SELECT проверка допускает два права чтения метаданных ключей Always Encrypted — `VIEW ANY COLUMN ENCRYPTION KEY DEFINITION` и `VIEW ANY COLUMN MASTER KEY DEFINITION`. Для этих двух прав разрешён только обычный GRANT на уровне базы. При WITH GRANT OPTION клиент блокирует чтение. Не предлагай отзывать права у общей роли для обхода отказа.
 
 ## Диск и память
 

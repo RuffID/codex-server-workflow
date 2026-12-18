@@ -2,10 +2,38 @@ function Invoke-Workflow {
     param(
         [string]$Command, [string]$RepositoryPath, [string]$Project, [string]$Server,
         [string]$Action, [string]$Name, [int]$Lines = 100, [string]$OperationId,
+        [string]$LogDate, [string]$LogMatch, [int]$LogAfter, [string]$UntilUtc,
         [string]$ExpectedFingerprint, [string]$BackupFiles, [int]$JournalMiB,
-        [switch]$ReadApproved, [switch]$Confirmed
+        [switch]$ReadApproved, [switch]$Confirmed,
+        [string]$Database, [string]$Query, [switch]$SqlReadApproved, [string]$Container
     )
     $root = Get-RepositoryRoot $RepositoryPath
+    if ($Command -cin 'SqlSetup','SqlList','SqlRead') {
+        $allowed = @('Command','RepositoryPath','Project','Server')
+        if ($Command -cne 'SqlSetup') { $allowed += 'Container','ReadApproved','SqlReadApproved' }
+        if ($Command -ceq 'SqlRead') { $allowed += 'Database','Query' }
+        foreach ($parameter in $PSBoundParameters.Keys) {
+            if ($parameter -notin $allowed) { throw 'unexpected-sql-parameters' }
+        }
+        if ($PSBoundParameters.ContainsKey('Container') -and $Container -cnotmatch '\A[a-zA-Z0-9][a-zA-Z0-9_.-]*\z') {
+            throw 'invalid-sql-container'
+        }
+        if ($PSBoundParameters.ContainsKey('Database') -and [string]::IsNullOrWhiteSpace($Database)) {
+            throw 'invalid-sql-database'
+        }
+    } elseif ($PSBoundParameters.ContainsKey('Container') -or $PSBoundParameters.ContainsKey('Database') -or $PSBoundParameters.ContainsKey('Query') -or
+              $PSBoundParameters.ContainsKey('SqlReadApproved')) {
+        throw 'unexpected-sql-parameters'
+    }
+    if (($PSBoundParameters.ContainsKey('LogDate') -or $PSBoundParameters.ContainsKey('LogMatch') -or
+         $PSBoundParameters.ContainsKey('LogAfter')) -and
+        ($Command -cne 'Read' -or $Action -cne 'ContainerFileLogs')) {
+        throw 'unexpected-log-parameters'
+    }
+    if ($PSBoundParameters.ContainsKey('UntilUtc') -and
+        ($Command -cne 'Read' -or $Action -cne 'ContainerLogs' -or !$UntilUtc)) {
+        throw 'unexpected-log-cutoff'
+    }
     if ($ExpectedFingerprint -and $Command -cne 'Fingerprint') { throw 'unexpected-fingerprint' }
     if ($BackupFiles -and ($Action -cne 'DeleteBackups' -or $Command -cnotin 'Prepare','Execute')) {
         throw 'unexpected-backup-files'
@@ -39,6 +67,12 @@ function Invoke-Workflow {
     }
     if (!$PSBoundParameters.ContainsKey('Project') -or !$PSBoundParameters.ContainsKey('Server') -or
         !$PSBoundParameters.Project -or !$PSBoundParameters.Server) { throw 'explicit-target-required' }
+    if ($Command -ceq 'SqlSetup') { return Get-SqlSetup $target }
+    if ($Command -cin 'SqlList','SqlRead') {
+        if (!$ReadApproved) { throw 'read-approval-required' }
+        if (!$SqlReadApproved) { throw 'sql-read-approval-required' }
+        return Invoke-SqlRead $target $Container $Database $Query -ListOnly:($Command -ceq 'SqlList')
+    }
     if ($Command -ceq 'Fingerprint') {
         if (!$ReadApproved) { throw 'read-approval-required' }
         $settings = Get-ConnectionSettings $target -Probe
@@ -48,11 +82,12 @@ function Invoke-Workflow {
     switch -CaseSensitive ($Command) {
         'Read' {
             if (!$ReadApproved) { throw 'read-approval-required' }
-            if ($Action -cnotin 'Uptime','Disk','Memory','Processes','Containers','ContainerStats','ContainerState','ContainerLogs',
-                'ServiceState','ServiceLogs','DiskUsage','DockerDisk','DockerImages','BackupFiles','ContainerMemory','SqlMemoryLimits','JournalStatus') {
+            if ($Action -cnotin 'Uptime','Disk','Memory','Processes','Containers','ContainerStats','ContainerState','ContainerMounts','ContainerLogs','ContainerFileLogs',
+                'ServiceState','ServiceLogs','DiskUsage','DockerDisk','DockerImages','BackupFiles','ContainerMemory','WpfReleaseStatus',
+                'VolumeCreatedAt','VolumeEvents','SqlMemoryLimits','JournalStatus') {
                 throw 'unsupported-read'
             }
-            $line = Get-RemoteLine $Action $Name $Lines
+            $line = Get-RemoteLine $Action $Name $Lines -LogDate $LogDate -LogMatch $LogMatch -LogAfter $LogAfter -UntilUtc $UntilUtc
             $settings = Get-ConnectionSettings $target
             $read = Invoke-PinnedTransport $settings $line
             if ($Action -cin 'Containers','ContainerStats','ContainerState','ContainerLogs' -and
@@ -62,6 +97,13 @@ function Invoke-Workflow {
                     $read = Invoke-PinnedTransport $settings "/usr/bin/sudo -k -S -p '' -- $line"
                 }
                 $read.usedSudo = $true
+            }
+            if ($UntilUtc -and $read.status -ceq 'ok') {
+                $records = $read.output.TrimEnd([char[]]"`r`n") -split '\r?\n', ($Lines + 1)
+                if ($records.Count -gt $Lines) {
+                    $read.output = $records[0..($Lines - 1)] -join "`n"
+                    $read.truncated = $true
+                }
             }
             return $read
         }
