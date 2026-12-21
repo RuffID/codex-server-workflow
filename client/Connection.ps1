@@ -80,7 +80,14 @@ function Get-ConnectionSettings($Target, [switch]$Probe) {
     return $values
 }
 
-function Invoke-PinnedTransport($Settings, [string]$Line, [switch]$Probe, [switch]$Change, [string]$ExpectedFingerprint, [switch]$ManualSql, $SqlRead) {
+function Invoke-PinnedTransport($Settings, [string]$Line, [switch]$Probe, [switch]$Change, [string]$ExpectedFingerprint, [switch]$ManualSql, $SqlRead,
+                                [hashtable]$SudoRead, [switch]$WithPassword, [hashtable]$Cleanup) {
+    if ($Cleanup -and (!$Change -or $Probe -or $ManualSql -or $SqlRead -or $SudoRead -or $WithPassword)) {
+        throw 'unsupported-sudo-cleanup'
+    }
+    if ($SudoRead -or $WithPassword) {
+        if ($Line -or $Probe -or $Change -or $ManualSql -or $SqlRead -or !$SudoRead) { throw 'unsupported-sudo-command' }
+    }
     if ($Probe -or !$Settings.HOSTKEY) {
         # The probe always rejects the handshake before password authentication.
         $seen = Invoke-ServerTransport $Settings '' -Probe
@@ -93,6 +100,8 @@ function Invoke-PinnedTransport($Settings, [string]$Line, [switch]$Probe, [switc
     }
     Save-FirstFingerprint $Settings.PinPath $Settings.HOSTKEY
     if ($Probe) { return @{status='pinned'; fingerprint=$Settings.HOSTKEY} }
+    if ($Cleanup) { return Invoke-ServerTransport $Settings $Line -Change -Cleanup $Cleanup }
+    if ($SudoRead) { return Invoke-ServerTransport $Settings -SudoRead $SudoRead -WithPassword:$WithPassword }
     if ($SqlRead) { return Invoke-ServerTransport $Settings $Line -SqlRead $SqlRead }
     return Invoke-ServerTransport $Settings $Line -Change:$Change -ManualSql:$ManualSql
 }
@@ -112,15 +121,22 @@ function New-TransportClient($Settings, [switch]$Probe) {
     return [Renci.SshNet.SshClient]::new($Settings.HOST, [int]$Settings.PORT, $Settings.USER, $password)
 }
 
-function Get-DockerFailure([string]$Text) {
-    # Never include raw daemon output, socket paths or SSH parameters in error reports.
+function Get-SudoFailure([string]$Text) {
     switch -Regex ($Text) {
-        'sudo:.*password is required' { return 'sudo-password-required' }
+        '(?m)^sudo: (a )?password is required\s*$' { return 'sudo-password-required' }
         'sudo:.*(incorrect password|authentication failure)|sorry, try again' { return 'sudo-auth-failed' }
         'sudo:.*(terminal is required|no tty|must have a tty)' { return 'sudo-terminal-required' }
         'not in the sudoers|not allowed to execute|may not run sudo|sudo:.*(denied|not allowed)' { return 'sudo-denied' }
         'sudo: (command )?not found' { return 'sudo-missing' }
-        '(permission denied|access is denied).*(docker|socket)|docker\.sock.*permission denied' { return 'docker-socket-permission-denied' }
+    }
+}
+
+function Get-DockerFailure([string]$Text) {
+    # Never include raw daemon output, socket paths or SSH parameters in error reports.
+    $sudo = Get-SudoFailure $Text
+    if ($sudo) { return $sudo }
+    switch -Regex ($Text) {
+        '(permission denied|access is denied).*?(docker (daemon )?socket|docker (daemon )?api|docker\.sock)|docker\.sock.*permission denied' { return 'docker-socket-permission-denied' }
         'no such (container|object)' { return 'container-not-found' }
         '(?m)^(log-directory-unavailable|unsafe-log-file|unreadable-log-file|log-file-not-found)\r?$' { return $Matches[1] }
         'client version .*too (old|new)|minimum supported api version' { return 'docker-api-version' }
@@ -135,7 +151,21 @@ function Get-DockerFailure([string]$Text) {
     }
 }
 
-function Invoke-DockerSudoRead($Remote, [string]$Password) {
+function Test-PartialJournalRead([string]$Line, [string]$ErrorText) {
+    return $Line -cmatch '^(?:sudo -n -- |/usr/bin/sudo -k -S -p '' -- )?journalctl --no-pager ' -and
+        $ErrorText -match 'not seeing messages from other users and the system|insufficient permissions'
+}
+
+function Get-HostReadFailure([string]$Text) {
+    $sudo = Get-SudoFailure $Text
+    if ($sudo) { return $sudo }
+    if ($Text -match 'permission denied|access denied|insufficient permissions|operation not permitted') {
+        return 'permission-denied'
+    }
+    return 'command-failed'
+}
+
+function Invoke-SudoInput($Remote, [string]$Password) {
     if (!$Password -or $Password -match '[\r\n\x00]') { throw 'unsupported-sudo-password' }
     return Invoke-RemoteInput $Remote @($Password)
 }
@@ -154,7 +184,18 @@ function Invoke-RemoteInput($Remote, [string[]]$Fields) {
     return $Remote.Result
 }
 
-function Invoke-ServerTransport($Settings, [string]$Line, [switch]$Probe, [switch]$Change, [switch]$ManualSql, $SqlRead) {
+function Invoke-ServerTransport($Settings, [string]$Line, [switch]$Probe, [switch]$Change, [switch]$ManualSql, $SqlRead,
+                                [hashtable]$SudoRead, [switch]$WithPassword, [hashtable]$Cleanup) {
+    if ($Cleanup) {
+        if (!$Change -or $Probe -or $ManualSql -or $SqlRead -or $SudoRead -or $WithPassword -or
+            ![string]::Equals($Line, (Get-SudoCleanupLine @Cleanup), [StringComparison]::Ordinal)) {
+            throw 'unsupported-sudo-cleanup'
+        }
+    } elseif ($Line -match '^\s*(/usr/bin/)?sudo\b') { throw 'unsupported-sudo-command' }
+    if ($SudoRead -or $WithPassword) {
+        if ($Line -or $Probe -or $Change -or $ManualSql -or $SqlRead -or !$SudoRead) { throw 'unsupported-sudo-command' }
+        $Line = Get-SudoReadLine $SudoRead -WithPassword:$WithPassword
+    }
     Import-SshTransport
     $expected = if ($Probe) { '' } else { $Settings.HOSTKEY }
     $pin = [ServerWorkflow.Pin]::new($expected)
@@ -174,15 +215,16 @@ function Invoke-ServerTransport($Settings, [string]$Line, [switch]$Probe, [switc
             } elseif ($ManualSql) {
                 if ($Change -or $Probe -or $env:CODEX_THREAD_ID -or [Console]::IsInputRedirected) { throw 'interactive-only' }
                 $output = Invoke-ManualSqlInput $remote
-            } elseif ($Line.StartsWith("/usr/bin/sudo -k -S -p '' -- ", [StringComparison]::Ordinal)) {
-                if ($Change -or $Line -cnotmatch "^/usr/bin/sudo -k -S -p '' -- docker --host unix:///var/run/docker\.sock (ps|stats|inspect|logs) ") {
-                    throw 'unsupported-sudo-command'
-                }
-                $output = Invoke-DockerSudoRead $remote $Settings.PASSWORD
+            } elseif ($WithPassword -or $Cleanup) {
+                $output = Invoke-SudoInput $remote $Settings.PASSWORD
             } else {
                 $output = $remote.Execute()
             }
             if ($null -eq $remote.ExitStatus) { throw 'unknown-exit-status' }
+            if ($remote.ExitStatus -eq 0 -and !$Change -and !$SqlRead -and !$ManualSql -and
+                (Test-PartialJournalRead $Line $remote.Error)) {
+                return @{status='failed'; code='permission-denied'}
+            }
             if ($remote.ExitStatus -ne 0) {
                 if ($SqlRead -and $SqlRead.mode -cne 'containers') { return Get-SqlReadFailure $remote.ExitStatus $remote.Error }
                 $failure = @{status='failed'; exitCode=$remote.ExitStatus}
@@ -191,7 +233,9 @@ function Invoke-ServerTransport($Settings, [string]$Line, [switch]$Probe, [switc
                     return $failure
                 }
                 if ($Line -cmatch "^(?:sudo -n -- |/usr/bin/sudo -k -S -p '' -- )?docker --host ") {
-                    $failure.code = Get-DockerFailure ($remote.Error + ' ' + $output)
+                    $failure.code = Get-DockerFailure ($remote.Error + "`n" + $output)
+                } elseif (!$Change) {
+                    $failure.code = Get-HostReadFailure $remote.Error
                 }
                 return $failure
             }

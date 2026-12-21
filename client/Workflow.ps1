@@ -4,10 +4,12 @@ function Invoke-Workflow {
         [string]$Action, [string]$Name, [int]$Lines = 100, [string]$OperationId,
         [string]$LogDate, [string]$LogMatch, [int]$LogAfter, [string]$UntilUtc,
         [string]$ExpectedFingerprint, [string]$BackupFiles, [int]$JournalMiB,
-        [switch]$ReadApproved, [switch]$Confirmed,
+        [switch]$ReadApproved, [switch]$Confirmed, [switch]$SudoCleanup,
         [string]$Database, [string]$Query, [switch]$SqlReadApproved, [string]$Container
     )
     $root = Get-RepositoryRoot $RepositoryPath
+    if ($SudoCleanup -and ($Command -cnotin 'Prepare','Execute' -or
+        $Action -cnotin 'PruneImages','PruneBuildCache','DeleteBackups')) { throw 'unsupported-sudo-cleanup' }
     if ($Command -cin 'SqlSetup','SqlList','SqlRead') {
         $allowed = @('Command','RepositoryPath','Project','Server')
         if ($Command -cne 'SqlSetup') { $allowed += 'Container','ReadApproved','SqlReadApproved' }
@@ -87,14 +89,18 @@ function Invoke-Workflow {
                 'VolumeCreatedAt','VolumeEvents','SqlMemoryLimits','JournalStatus') {
                 throw 'unsupported-read'
             }
-            $line = Get-RemoteLine $Action $Name $Lines -LogDate $LogDate -LogMatch $LogMatch -LogAfter $LogAfter -UntilUtc $UntilUtc
+            $diagnostic = @{
+                Action=$Action; Name=$Name; Lines=$Lines; LogDate=$LogDate
+                LogMatch=$LogMatch; LogAfter=$LogAfter; UntilUtc=$UntilUtc
+            }
+            $line = Get-RemoteLine @diagnostic
             $settings = Get-ConnectionSettings $target
             $read = Invoke-PinnedTransport $settings $line
-            if ($Action -cin 'Containers','ContainerStats','ContainerState','ContainerLogs' -and
-                $read.status -ceq 'failed' -and $read['code'] -ceq 'docker-socket-permission-denied') {
-                $read = Invoke-PinnedTransport $settings "sudo -n -- $line"
+            $permissionFailure = Get-ReadPermissionFailure $Action
+            if ($permissionFailure -and $read.status -ceq 'failed' -and $read['code'] -ceq $permissionFailure) {
+                $read = Invoke-PinnedTransport $settings -SudoRead $diagnostic
                 if ($read.status -ceq 'failed' -and $read['code'] -ceq 'sudo-password-required') {
-                    $read = Invoke-PinnedTransport $settings "/usr/bin/sudo -k -S -p '' -- $line"
+                    $read = Invoke-PinnedTransport $settings -SudoRead $diagnostic -WithPassword
                 }
                 $read.usedSudo = $true
             }
@@ -124,5 +130,5 @@ function Invoke-Workflow {
         default { throw 'unsupported-command' }
     }
     $settings = Get-ConnectionSettings $target
-    return Invoke-ChangeStep (Join-Path $base 'data') $env:CODEX_THREAD_ID $root $target $settings $Action $Name $OperationId $Confirmed $BackupFiles $JournalMiB
+    return Invoke-ChangeStep (Join-Path $base 'data') $env:CODEX_THREAD_ID $root $target $settings $Action $Name $OperationId $Confirmed $BackupFiles $JournalMiB -SudoCleanup:$SudoCleanup
 }

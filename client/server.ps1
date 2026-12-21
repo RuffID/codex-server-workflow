@@ -7,7 +7,7 @@ param(
     [string]$Name, [int]$Lines = 100, [string]$OperationId,
     [string]$LogDate, [string]$LogMatch, [int]$LogAfter, [string]$UntilUtc,
     [string]$ExpectedFingerprint, [string]$BackupFiles, [int]$JournalMiB,
-    [switch]$ReadApproved, [switch]$Confirmed,
+    [switch]$ReadApproved, [switch]$Confirmed, [switch]$SudoCleanup,
     [string]$Database, [string]$Query, [switch]$SqlReadApproved, [string]$Container
 )
 

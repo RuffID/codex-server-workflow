@@ -1,5 +1,5 @@
 # Команды серверного клиента
-
+ `journalctl` может успешно вернуть объём только доступных файлов. JournalStatus проверяет их доступность перед подсчётом. При расхождении сопоставь результат с `/var/log/journal` из `DiskUsage -Name Log` и различай размер каталога и объём журналов.
 Windows, PowerShell 7.5+. В `clientRepositoryPath` проверь `config.json` и файлы `client/server.ps1`, `client/Projects.ps1`, `client/Workflow.ps1`, `client/Connection.ps1`, `client/Operations.ps1`, `client/Storage.ps1`, `client/SqlRead/SqlRead.ps1`. При первом использовании на другом компьютере пользователь создаёт локальный config.json со schemaVersion 1 и пустым массивом repositories. Зависимости SSH.NET перечислены в Connection.ps1. Не скачивай пакеты автоматически.
 
 Примеры ниже используют демонстрационные параметры. Вызывай клиент в отдельном процессе. В каждой команде подставляй проверенный абсолютный путь и полный путь текущего рабочего репозитория.
@@ -59,7 +59,12 @@ pwsh -NoProfile -File $client -Command Read -RepositoryPath $repo -Project ABC -
 - Для логов Lines от 1 до 500. При truncated вывод неполный. Клиент маскирует совпадения с реквизитами, поэтому отдельные строки и цифры могут быть искажены. Не считай вывод проверенным на отсутствие других секретов.
 - При host-key-mismatch остановись, попроси владельца проверить причину смены. При ssh-failed не подбирай параметры, при ssh-dependency-missing сообщи о необходимости подготовить локальный кеш NuGet. Не обходи отказ.
 
-Для Containers, ContainerStats, ContainerState и ContainerLogs после docker-socket-permission-denied клиент повторяет ту же команду с `sudo -n --` и возвращает usedSudo. Только при sudo-password-required допускается одна автоматическая попытка через `/usr/bin/sudo -k -S` с паролем этой SSH-сессии через stdin. При sudo-auth-failed, sudo-terminal-required, sudo-denied или иной ошибке не повторяй попытки и не запрашивай пароль. Повышение не применяется к Prepare и Execute.
+После согласования чтения клиент начинает без повышения прав. Только для перечисленных операций при соответствующем отказе он повторяет ту же проверку через `sudo -n --` и возвращает `usedSudo=true`.
+
+- При `docker-socket-permission-denied` доступны Containers, ContainerStats, ContainerState, ContainerMounts, ContainerLogs, ContainerFileLogs, DockerDisk, DockerImages, ContainerMemory, SqlMemoryLimits, BackupFiles, WpfReleaseStatus, VolumeCreatedAt и VolumeEvents. Отказ внутри контейнера не разрешает повышение прав.
+- При `permission-denied` на хосте доступны Disk, DiskUsage, Memory, Processes, ServiceState, ServiceLogs и JournalStatus. Для JournalStatus используется только встроенная проверка без параметров.
+
+Только при `sudo-password-required` допустима одна автоматическая попытка через `/usr/bin/sudo -k -S` с паролем этой SSH-сессии через stdin. При отказе остановись, сообщи код причины и не запрашивай пароль. Автоматический повтор не применяется к Uptime, SQL-запросам, SqlMemory, Prepare или Execute. Произвольные команды и пути запрещены.
 
 ## Чтение SQL Server
 
@@ -120,7 +125,7 @@ pwsh -NoProfile -File $client -Command SqlRead -RepositoryPath $repo -Project AB
 
 ## Диск и память
 
-Используй Read с явной целью и разрешением на чтение. Новые команды не повышают права. При отказе остановись.
+Используй Read с явной целью и разрешением на чтение. Автоматический повтор ограничен [правилами диагностики](#диагностика). При окончательном отказе остановись.
 
 ```powershell
 pwsh -NoProfile -File $client -Command Read -RepositoryPath $repo -Project ABC -Server PROD -Action DiskUsage -Name Var -ReadApproved
@@ -129,9 +134,9 @@ pwsh -NoProfile -File $client -Command Read -RepositoryPath $repo -Project ABC -
 pwsh -NoProfile -File $client -Command Read -RepositoryPath $repo -Project ABC -Server PROD -Action SqlMemoryLimits -Name sql1 -ReadApproved
 ```
 
-- DiskUsage использует GNU du с глубиной 1 в пределах одного раздела. Допустимы Root, Var, Log, Docker, Opt и Home для /, /var, /var/log, /var/lib/docker, /opt и /home. На большом разделе возможен тайм-аут. Начинай с Disk и DockerDisk.
+- DiskUsage использует GNU du с глубиной 1 в пределах одного раздела. Допустимы Root, Var, Log, Docker, Containerd, VarOpt, Opt и Home для /, /var, /var/log, /var/lib/docker, /var/lib/containerd, /var/opt, /opt и /home. На большом разделе возможен тайм-аут. Начинай с Disk и DockerDisk.
 - DockerDisk показывает использование места и оценку очистки через docker system df. DockerImages перечисляет образы. Не суммируй размеры общих слоёв.
-- BackupFiles показывает байты и имена обычных файлов вида `backup_Project_2026.01.31_180000.bak` непосредственно в /var/opt/mssql/backups внутри контейнера. Нужен GNU find. Проверь принадлежность копий проекту, полноту вывода и возможную маскировку.
+- BackupFiles показывает размер в байтах, имя, время изменения UTC и inode обычных файлов `backup_Project_2026.01.31_180000.bak` и `backup_Project_31.01.2026_180000123.bak` в /var/opt/mssql/backups. Нужен GNU find. Проверь полноту вывода, проект и маскирование. Определяй свежесть по времени записи, при неоднозначности остановись.
 - ContainerMemory с именем контейнера показывает настройки Docker в байтах. Нулевой memoryBytes означает отсутствие отдельного лимита Docker. ContainerStats показывает текущее потребление.
 - SqlMemoryLimits с именем контейнера читает только MSSQL_MEMORY_LIMIT_MB и memory.memorylimitmb из секции [memory] файла /var/opt/mssql/mssql.conf. Нужны sh и awk. unset означает отсутствие явно заданного значения. Эти параметры и min/max server memory внутри SQL Server проверяются раздельно.
 
@@ -176,17 +181,24 @@ pwsh -NoProfile -File $client -Command Prepare -RepositoryPath $repo -Project AB
 
 ## Подтверждение изменений
 
-Поддерживаются RestartContainer, RestartService, PruneImages, DeleteBackups, SetJournalLimit и VacuumJournal. В чате Codex нужен CODEX_THREAD_ID. Сначала подготовка без SSH. Каждый пример ниже представляет отдельную операцию.
+Поддерживаются RestartContainer, RestartService, PruneImages, PruneBuildCache, DeleteBackups, SetJournalLimit и VacuumJournal. В чате Codex нужен CODEX_THREAD_ID. Сначала подготовка без SSH. Каждый пример ниже представляет отдельную операцию.
 
 ```powershell
 pwsh -NoProfile -File $client -Command Prepare -RepositoryPath $repo -Project ABC -Server PROD -Action RestartContainer -Name web
 pwsh -NoProfile -File $client -Command Prepare -RepositoryPath $repo -Project ABC -Server PROD -Action PruneImages
+pwsh -NoProfile -File $client -Command Prepare -RepositoryPath $repo -Project ABC -Server PROD -Action PruneBuildCache -SudoCleanup
 pwsh -NoProfile -File $client -Command Prepare -RepositoryPath $repo -Project ABC -Server PROD -Action DeleteBackups -Name sql1 -BackupFiles 'backup_Project_2026.01.31_180000.bak,backup_Project_2026.02.01_180000.bak'
 ```
 
 PruneImages удаляет все образы хоста, на которые при выполнении не ссылается ни один контейнер, включая остановленные контейнеры при проверке ссылок. Состав может измениться с момента просмотра. Локальный откат может потребовать повторной загрузки или сборки. Тома, контейнеры и файлы резервных копий эта команда не удаляет.
 
+PruneBuildCache удаляет неиспользуемый кеш сборщика Docker на хосте. Следующие сборки могут занять больше времени и потребовать скачивания зависимостей.
+
+Для этих двух операций и DeleteBackups при отсутствии прямого доступа к Docker можно явно передать `-SudoCleanup` на обоих этапах. Покажи полученную команду с sudo до отдельного согласия. Команда и режим привязаны к operationId. Клиент отправляет пароль SSH через stdin один раз при Execute, повторов и смены режима нет.
+
 DeleteBackups принимает от 1 до 100 точных имён через запятую без пробелов, каталогов и масок. Все имена проверяются до удаления. Символические ссылки запрещены. Удаление необратимо, операция не атомарна. Проверь возможность восстановления и согласуй удаление последней копии. S3 клиент не проверяет. После ошибки возможна частичная очистка, проверь оставшиеся файлы разрешённым чтением.
+
+Для сохранения самой свежей копии можно вместо имён передать `-BackupFiles 'keep=33:999,22:888,11:777'`. Первая пара inode:байты задаёт сохраняемую копию, следующие 1–100 пар явно определяют удаляемые файлы. Используй только полные пары из актуального BackupFiles. Не угадывай скрытые части имён. До удаления клиент проверяет формат имён, размер, единственную жёсткую ссылку и строго более новое время сохраняемой копии. После подтверждения повторно сверь список, при расхождении остановись.
 
 После отдельного согласия на показанный вариант используй полученный operationId. Срок 15 минут. Не меняй параметры и не генерируй собственный идентификатор.
 
@@ -194,6 +206,6 @@ DeleteBackups принимает от 1 до 100 точных имён чере�
 pwsh -NoProfile -File $client -Command Execute -RepositoryPath $repo -Project ABC -Server PROD -Action RestartContainer -Name web -OperationId '<operationId>' -Confirmed
 ```
 
-Для очистки в Execute перенеси из соответствующего Prepare точные Action, Name и BackupFiles, если они использовались. Для PruneImages имя не передаётся. Проверяй результат через Disk, DockerDisk и BackupFiles.
+Для очистки в Execute перенеси из соответствующего Prepare точные Action, Name BackupFiles и SudoCleanup, если они использовались. Для PruneImages и PruneBuildCache имя не передаётся. Проверяй результат через Disk, DockerDisk и BackupFiles.
 
 Использованный идентификатор повторно не работает. При unknown, ошибке после отправки или потере ответа не создавай новую операцию для обхода защиты. При completed сообщи об успешном завершении команды. Работоспособность проверяется отдельно.

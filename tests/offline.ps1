@@ -102,6 +102,8 @@ try {
     Assert-Blocked { Get-RemoteLine DiskUsage etc 1 } 'unsupported-disk-location'
     Assert-Blocked { Get-RemoteLine DiskUsage '../' 1 } 'invalid-target-name'
     $journalStatus = Get-RemoteLine JournalStatus '' 1
+    Assert-True ($journalStatus.Contains('/var/log/journal/*/*.journal*') -and $journalStatus.Contains('! test -r "$f"') -and
+        $journalStatus.IndexOf('journal: permission denied') -lt $journalStatus.IndexOf('journalctl --disk-usage')) 'check file access before reporting journal size'
     Assert-True ($journalStatus.Contains('journalctl --disk-usage') -and $journalStatus.Contains('cat-config systemd/journald.conf') -and
         $journalStatus -notmatch 'vacuum|rotate|restart|mkdir|sudo') 'journal read has no changes'
     Assert-Blocked { Get-RemoteLine JournalStatus 'other' 1 } 'unexpected-target-name'
@@ -136,7 +138,10 @@ try {
     }
     $inventory = Get-RemoteLine BackupFiles db 1
     Assert-True ($inventory.Contains('-maxdepth 1') -and $inventory.Contains('-type f') -and
-        $inventory.Contains('%s %f') -and $inventory -notmatch 'rm |delete') 'bounded backup inventory'
+        $inventory.Contains('%s %f %T+ %i') -and $inventory.Contains('TZ=UTC') -and $inventory -notmatch 'rm |delete') 'bounded backup inventory'
+    $newBackup = 'backup_Example_16.12.2026_050253692.bak'
+    Assert-True ((Get-RemoteLine DeleteBackups db 1 $newBackup).EndsWith("sh $newBackup")) 'millisecond backup format'
+    Assert-Blocked { Get-RemoteLine DeleteBackups db 1 'backup_Example_16.12.2026_05025369.bak' } 'invalid-backup-list'
     foreach ($action in 'BackupFiles','DeleteBackups','SqlMemoryLimits','SqlMemory','ContainerMemory') {
         Assert-Blocked { Get-RemoteLine $action 'db;whoami' 1 } 'invalid-target-name'
     }
@@ -148,6 +153,16 @@ try {
     Assert-Blocked { Get-RemoteLine DeleteBackups db 1 } 'invalid-backup-list'
     Assert-Blocked { Get-RemoteLine PruneImages '' 1 $backup } 'unexpected-backup-files'
     Assert-Blocked { Get-RemoteLine PruneImages db 1 } 'unexpected-target-name'
+    $selection = 'keep=33:99,22:88,11:77'
+    $deleteById = Get-RemoteLine DeleteBackups db 1 $selection
+    Assert-True ($deleteById.EndsWith('sh 33:99 22:88 11:77') -and $deleteById.Contains('-links 1') -and
+        $deleteById.Contains('test "$keep" -nt "$file"') -and $deleteById.Contains('test -s "$keep"') -and
+        $deleteById.Contains('test ! -L "$keep"; rm -- "$@"') -and $deleteById.Contains('-inum') -and
+        $deleteById.Contains('-size') -and $deleteById.Contains('-regex')) 'pin retained and older copies before deletion'
+    foreach ($bad in 'keep=1:1','keep=1:1,1:2','keep=1:1,2:2,2:2','keep=0:1,2:2','keep=1:0,2:1',
+        'keep=123:123,2:2;id','keep=1:1,2:*','keep=3:2,01:5',("keep=3:2,1:5`n"),"keep=1:1,$backup") {
+        Assert-Blocked { Get-RemoteLine DeleteBackups db 1 $bad } 'invalid-backup-list'
+    }
     Assert-True ((Get-RemoteLine 'ServiceLogs' 'nginx' 42) -match '-n 42 -u nginx.service') 'service log range'
 
     Import-SshTransport
@@ -180,7 +195,7 @@ try {
     function Read-RegistryFile($File) { return $script:local }
     function Get-SettingNames { return $script:names }
     function Get-ConnectionSettings($Target,[switch]$Probe) { return $script:sample }
-    function Invoke-ServerTransport($Settings,$Line,[switch]$Probe,[switch]$Change,[switch]$ManualSql,$SqlRead) {
+    function Invoke-ServerTransport($Settings,$Line,[switch]$Probe,[switch]$Change,[switch]$ManualSql,$SqlRead,$Cleanup) {
         if ($Probe) {
             $script:probes++
             if (!$script:presented) { return @{status='ssh-failed'} }
@@ -203,6 +218,10 @@ try {
             }
             $script:sqlInput = $SqlRead
         }
+        if ($Cleanup) {
+            Assert-True ($Change -and $Line -ceq (Get-SudoCleanupLine @Cleanup) -and $Line -cnotmatch 'testpass') 'exact approved cleanup'
+            return @{status='completed'}
+        }
         if ($Change) { throw 'simulated-timeout' }
         return @{status='ok'; line=$Line}
     }
@@ -218,7 +237,7 @@ try {
     Assert-Blocked { Invoke-Workflow Execute @params -Action RestartService -Name nginx } 'confirmation-required'
     Assert-Blocked { Invoke-Workflow Read -RepositoryPath 'D:/Work/Repo' -Project XYZ -Server PROD -ReadApproved } 'project-not-registered'
     Assert-Blocked { Invoke-Workflow Register @params } 'confirmation-required'
-    foreach ($action in 'DeleteBackups','PruneImages','SqlMemory','SetJournalLimit','VacuumJournal') {
+    foreach ($action in 'DeleteBackups','PruneImages','PruneBuildCache','SqlMemory','SetJournalLimit','VacuumJournal') {
         Assert-Blocked { Invoke-Workflow Read @params -ReadApproved -Action $action } 'unsupported-read'
     }
     Assert-Blocked { Invoke-Workflow Read @params -Action JournalStatus } 'read-approval-required'
@@ -316,6 +335,31 @@ try {
     Assert-True ((Invoke-ChangeStep @journal -JournalMiB 512 -OperationId $limitId -Confirmed $true).status -eq 'unknown') 'lost configuration response'
     Assert-Blocked { Invoke-ChangeStep @journal -JournalMiB 512 -OperationId $limitId -Confirmed $true } 'no-pending-operation'
     Assert-True ($calls -eq 6) 'journal changes sent once each'
+    foreach ($action in 'RestartContainer','RestartService','SetJournalLimit','VacuumJournal','SqlMemory','Containers') {
+        Assert-Blocked { Invoke-Workflow Prepare @params -Action $action -SudoCleanup } 'unsupported-sudo-cleanup'
+        Assert-Blocked { Get-SudoCleanupLine $action '' '' } 'unsupported-sudo-cleanup'
+    }
+    Assert-Blocked { Invoke-Workflow Read @params -Action PruneImages -ReadApproved -SudoCleanup } 'unsupported-sudo-cleanup'
+    foreach ($action in 'PruneImages','PruneBuildCache','DeleteBackups') {
+        $targetName = if ($action -ceq 'DeleteBackups') { 'db' } else { '' }
+        $fileList = if ($targetName) { $selection } else { '' }
+        $request = @($root,'thread-one',$root,$selected,$sample,$action,$targetName)
+        $plan = Invoke-ChangeStep @request -BackupFiles $fileList -SudoCleanup
+        $expected = "/usr/bin/sudo -k -S -p '' -- " + (Get-RemoteLine $action $targetName 1 $fileList)
+        Assert-True ($plan.command -ceq $expected) "bind sudo to $action"
+        if ($action -ceq 'PruneBuildCache') {
+            Assert-True ($plan.command.EndsWith('docker --host unix:///var/run/docker.sock builder prune --all --force')) 'builder only'
+        }
+        Assert-Blocked { Invoke-ChangeStep @request -BackupFiles $fileList -OperationId $plan.operationId -Confirmed $true } 'operation-changed'
+        Assert-Blocked { Invoke-ChangeStep @request -BackupFiles $fileList -OperationId $plan.operationId -SudoCleanup } 'confirmation-required'
+        if ($targetName) {
+            Assert-Blocked { Invoke-ChangeStep @request -BackupFiles 'keep=44:99,22:88,11:77' -OperationId $plan.operationId -SudoCleanup -Confirmed $true } 'operation-changed'
+        }
+        $result = Invoke-ChangeStep @request -BackupFiles $fileList -OperationId $plan.operationId -SudoCleanup -Confirmed $true
+        Assert-True ($result.status -ceq 'completed') 'confirmed sudo cleanup'
+        Assert-Blocked { Invoke-ChangeStep @request -BackupFiles $fileList -OperationId $plan.operationId -SudoCleanup -Confirmed $true } 'no-pending-operation'
+    }
+    Assert-True ($calls -eq 9) 'one transport per elevated cleanup'
     $beforeSqlCalls = $calls
     $beforeSqlProbes = $probes
     $sqlSteps = [Collections.Generic.List[string]]::new()
@@ -485,61 +529,102 @@ try {
     Assert-True ((Get-DockerFailure 'sudo: a password is required') -eq 'sudo-password-required') 'noninteractive sudo'
     Assert-True ((Get-DockerFailure 'sample is not allowed to execute command') -eq 'sudo-denied') 'sudo policy'
     $attempts = [Collections.Generic.List[string]]::new()
+    Assert-True ((Get-HostReadFailure "du: cannot read directory '/var': Permission denied") -ceq 'permission-denied') 'disk access denied'
+    Assert-True ((Get-HostReadFailure 'No journal files were opened due to insufficient permissions.') -ceq 'permission-denied') 'service log denial'
+    Assert-True ((Get-HostReadFailure 'du: No such file or directory') -ceq 'command-failed') 'missing host path is not a permission problem'
+    Assert-True ((Get-HostReadFailure 'sudo: a password is required') -ceq 'sudo-password-required') 'noninteractive host sudo'
+    $hint = 'Hint: You are currently not seeing messages from other users and the system.'
+    $serviceLogs = Get-RemoteLine ServiceLogs nginx 25
+    Assert-True (Test-PartialJournalRead $serviceLogs $hint) 'partial system journal despite zero exit status'
+    Assert-True (Test-PartialJournalRead "sudo -n -- $serviceLogs" $hint) 'partial reads still fail after sudo'
+    Assert-True (!(Test-PartialJournalRead $serviceLogs '')) 'complete service journal'
+    Assert-True (!(Test-PartialJournalRead (Get-RemoteLine ContainerLogs web 25) $hint)) 'container output cannot trigger journal retry'
+    Assert-True ((Get-DockerFailure 'find: /var/opt/mssql/backups: Permission denied') -ceq 'permission-denied') 'in-container permissions are distinct'
+    Assert-True ((Get-DockerFailure 'permission denied while trying to connect to the docker API at unix:///var/run/docker.sock') -ceq 'docker-socket-permission-denied') 'docker API denial'
+    foreach ($action in 'DeleteBackups','PruneImages','PruneBuildCache','RestartContainer','RestartService','SetJournalLimit','VacuumJournal','SqlRead','SqlList','SqlMemory','Other') {
+        Assert-Blocked { Get-SudoReadLine @{Action=$action; Name='sample'; Lines=1} -WithPassword } 'unsupported-sudo-command'
+    }
+    Assert-Blocked { Get-SudoReadLine @{Action='DiskUsage'; Name='../'; Lines=1} } 'invalid-target-name'
+    Assert-Blocked { Get-SudoReadLine @{Action='BackupFiles'; Name='db'; Lines=1; BackupFiles=$backup} } 'unexpected-backup-files'
+    Assert-Blocked { Invoke-PinnedTransport $sample 'other' -SudoRead @{Action='Memory'; Lines=1} } 'unsupported-sudo-command'
+    Assert-Blocked { Invoke-PinnedTransport $sample -Change -SudoRead @{Action='Memory'; Lines=1} } 'unsupported-sudo-command'
+    Assert-Blocked { Invoke-PinnedTransport $sample -WithPassword } 'unsupported-sudo-command'
+    Assert-True ((Get-RemoteLine DiskUsage Containerd 1).EndsWith(' -- /var/lib/containerd')) 'containerd disk path'
+    Assert-True ((Get-RemoteLine DiskUsage VarOpt 1).EndsWith(' -- /var/opt')) 'var opt disk path'
     $reason = 'docker-socket-permission-denied'
-    function Invoke-PinnedTransport($Settings,$Line,[switch]$Probe,[switch]$Change) {
-        $script:attempts.Add($Line)
-        if ($script:reason -eq 'sudo-password-required' -and $script:attempts.Count -eq 1) {
-            return @{status='failed';code='docker-socket-permission-denied'}
+    $sudoResult = 'sudo-denied'
+    function Invoke-ServerTransport($Settings,$Line,[switch]$Probe,[switch]$Change,[switch]$ManualSql,$SqlRead,$SudoRead,[switch]$WithPassword) {
+        if ($SudoRead) {
+            Assert-True (!$Line -and !$Change -and !$SqlRead -and !$ManualSql -and !$Probe) 'only a structured read'
+            $Line = Get-SudoReadLine $SudoRead -WithPassword:$WithPassword
         }
-        return @{status='failed'; code=$script:reason}
+        $script:attempts.Add($Line)
+        if (!$SudoRead) { return @{status='failed';code=$script:reason} }
+        if ($WithPassword) { return @{status='ok';output='sample'} }
+        return @{status='failed';code=$script:sudoResult}
     }
     $denied = Invoke-Workflow Read @params -ReadApproved -Action ContainerLogs -Name web -Lines 25
-    Assert-True ($denied.usedSudo -and $attempts.Count -eq 2 -and $attempts[1] -ceq ('sudo -n -- ' + $attempts[0])) 'one identical privileged read'
+    Assert-True ($denied.usedSudo -and $denied.code -ceq 'sudo-denied' -and $attempts.Count -eq 2 -and $attempts[1] -ceq ('sudo -n -- ' + $attempts[0])) 'one identical privileged read'
     $attempts.Clear()
     [void](Invoke-Workflow Read @params -ReadApproved -Action ContainerFileLogs -Name web -LogDate 20261218 -LogMatch 'scheduled run' -LogAfter 5 -Lines 40)
-    Assert-True ($attempts.Count -eq 1 -and $attempts[0] -ceq $files) 'file log read never elevates'
+    Assert-True ($attempts.Count -eq 2 -and $attempts[0] -ceq $files -and $attempts[1] -ceq "sudo -n -- $files") 'preserve validated log filter'
     $attempts.Clear()
     [void](Invoke-Workflow Read @params -ReadApproved -Action Memory)
-    Assert-True ($attempts.Count -eq 1) 'no elevation outside Docker'
+    Assert-True ($attempts.Count -eq 1) 'host diagnostic ignores socket failures'
+    $reason = 'permission-denied'
     $attempts.Clear()
-    [void](Invoke-Workflow Read @params -ReadApproved -Action JournalStatus)
-    Assert-True ($attempts.Count -eq 1 -and $attempts[0] -ceq $journalStatus) 'journal read without elevation'
-    foreach ($action in 'DiskUsage','DockerDisk','DockerImages','BackupFiles','SqlMemoryLimits','ContainerMemory','ContainerMounts','WpfReleaseStatus','VolumeCreatedAt','VolumeEvents') {
+    [void](Invoke-Workflow Read @params -ReadApproved -Action BackupFiles -Name db)
+    Assert-True ($attempts.Count -eq 1) 'no elevation for failed access inside container'
+    $sudoResult = 'sudo-password-required'
+    foreach ($action in 'Disk','DiskUsage','Memory','Processes','ServiceState','ServiceLogs','JournalStatus') {
         $item = switch ($action) {
             'DiskUsage' { 'Var' }
-            { $_ -in 'DockerDisk','DockerImages' } { '' }
-            default { 'db' }
+            { $_ -in 'ServiceState','ServiceLogs' } { 'nginx' }
+            default { '' }
         }
         $attempts.Clear()
-        [void](Invoke-Workflow Read @params -ReadApproved -Action $action -Name $item)
-        Assert-True ($attempts.Count -eq 1 -and $attempts[0] -ceq (Get-RemoteLine $action $item 100)) 'storage read without elevation'
+        $answer = Invoke-Workflow Read @params -ReadApproved -Action $action -Name $item
+        $expected = Get-RemoteLine $action $item 100
+        Assert-True ($answer.usedSudo -and $answer.status -ceq 'ok' -and $attempts.Count -eq 3 -and $attempts[0] -ceq $expected) "host retry $action"
+        if ($action -ceq 'JournalStatus') {
+            $expected = "/bin/sh -ec '" + $journalStatus.Replace("'", "'\''") + "'"
+        }
+        Assert-True ($attempts[1] -ceq "sudo -n -- $expected" -and $attempts[2] -ceq "/usr/bin/sudo -k -S -p '' -- $expected") "bounded host retry $action"
     }
     $reason = 'container-not-found'
     $attempts.Clear()
     [void](Invoke-Workflow Read @params -ReadApproved -Action ContainerState -Name web)
     Assert-True ($attempts.Count -eq 1) 'no elevation for unrelated failures'
+    $reason = 'permission-denied'
+    foreach ($sudoResult in 'sudo-terminal-required','sudo-auth-failed','sudo-denied','sudo-missing','command-failed') {
+        $attempts.Clear()
+        $answer = Invoke-Workflow Read @params -ReadApproved -Action DiskUsage -Name Var
+        Assert-True ($attempts.Count -eq 2 -and $answer.usedSudo -and $answer.code -ceq $sudoResult) "no password retry for $sudoResult"
+    }
+    $sudoResult = 'sudo-password-required'
     $attempts.Clear()
     Assert-Blocked { Invoke-Workflow Read @params -ReadApproved -Action RestartContainer -Name web } 'unsupported-read'
     Assert-True ($attempts.Count -eq 0) 'no restart through read'
-    $reason = 'sudo-password-required'
-    foreach ($action in 'Containers','ContainerStats','ContainerState','ContainerLogs') {
+    $reason = 'docker-socket-permission-denied'
+    foreach ($action in 'Containers','ContainerStats','ContainerState','ContainerLogs','DockerDisk','DockerImages','BackupFiles','SqlMemoryLimits','ContainerMemory','ContainerMounts','WpfReleaseStatus','VolumeCreatedAt','VolumeEvents','ContainerFileLogs') {
         $attempts.Clear()
-        $item = if ($action -in 'ContainerState','ContainerLogs') { 'sample' } else { '' }
-        [void](Invoke-Workflow Read @params -ReadApproved -Action $action -Name $item)
-        Assert-True ($attempts.Count -eq 3 -and $attempts[2] -ceq ("/usr/bin/sudo -k -S -p '' -- " + $attempts[0])) 'single stdin sudo retry'
+        $item = if ($action -in 'Containers','ContainerStats','DockerDisk','DockerImages') { '' } else { 'sample' }
+        $extra = if ($action -ceq 'ContainerFileLogs') { @{LogDate='20261218'} } else { @{} }
+        $answer = Invoke-Workflow Read @params -ReadApproved -Action $action -Name $item @extra
+        Assert-True ($answer.usedSudo -and $answer.status -ceq 'ok' -and $attempts.Count -eq 3 -and $attempts[1] -ceq ('sudo -n -- ' + $attempts[0]) -and $attempts[2] -ceq ("/usr/bin/sudo -k -S -p '' -- " + $attempts[0])) "single stdin sudo retry $action"
         Assert-True (($attempts -join ' ') -notmatch 'testpass') 'no password in command'
     }
     $remote = [pscustomobject]@{Stream=[IO.MemoryStream]::new();Result='ok'}
     $remote | Add-Member ScriptMethod ExecuteAsync { param($Token) return [Threading.Tasks.Task]::CompletedTask }
     $remote | Add-Member ScriptMethod CreateInputStream { return $this.Stream }
-    $answer = Invoke-DockerSudoRead $remote 'testpass'
+    $answer = Invoke-SudoInput $remote 'testpass'
     Assert-True ($answer -ceq 'ok' -and !$remote.Stream.CanWrite) 'output only and stdin closed'
     Assert-True ([Text.Encoding]::UTF8.GetString($remote.Stream.ToArray()) -ceq "testpass`n") 'one password line'
     $remote.Stream = [IO.MemoryStream]::new()
     $answer = Invoke-RemoteInput $remote @('sample-login', 'sample-! $value')
     Assert-True ($answer -ceq 'ok' -and !$remote.Stream.CanWrite) 'two-field input closed'
     Assert-True ([Text.Encoding]::UTF8.GetString($remote.Stream.ToArray()) -ceq ("sample-login`n" + 'sample-! $value' + "`n")) 'literal values on separate stdin lines'
-    Assert-Blocked { Invoke-DockerSudoRead $remote "first`nsecond" } 'unsupported-sudo-password'
+    Assert-Blocked { Invoke-SudoInput $remote "first`nsecond" } 'unsupported-sudo-password'
     Assert-True ((Get-DockerFailure 'sudo: 1 incorrect password attempt') -eq 'sudo-auth-failed') 'stop on sudo authentication failure'
     function Invoke-PinnedTransport($Settings,$Line) {
         return @{status='ok';output="one`ntwo`nthree`n";truncated=$false}

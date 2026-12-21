@@ -70,6 +70,13 @@ function Get-JournalStatusLine {
     # Only emit size directives in configuration order, never the complete host configuration.
     return @'
 set -e
+# journalctl may report success for just the files visible to this user.
+for f in /var/log/journal /run/log/journal /var/log/journal/* /run/log/journal/* /var/log/journal/*/*.journal* /run/log/journal/*/*.journal*; do
+    if test -e "$f" && { ! test -r "$f" || { test -d "$f" && ! test -x "$f"; }; }; then
+        echo 'journal: permission denied' >&2
+        exit 1
+    fi
+done
 journalctl --disk-usage
 f=/etc/systemd/journald.conf.d/90-server-workflow.conf
 if test -e "$f" || test -L "$f"; then echo dropin=present; else echo dropin=absent; fi
@@ -96,6 +103,8 @@ function Get-DiskUsageLine([string]$Name) {
         'Var'    { '/var' }
         'Log'    { '/var/log' }
         'Docker' { '/var/lib/docker' }
+        'Containerd' { '/var/lib/containerd' }
+        'VarOpt' { '/var/opt' }
         'Opt'    { '/opt' }
         'Home'   { '/home' }
         default  { throw 'unsupported-disk-location' }
@@ -106,13 +115,30 @@ function Get-DiskUsageLine([string]$Name) {
 function Get-BackupLine([string]$Docker, [string]$Name, [switch]$Delete, [string]$BackupFiles) {
     # Pin the physical working directory before examining or removing any entry.
     $directory = 'cd -P /var/opt/mssql/backups; test "$(pwd -P)" = /var/opt/mssql/backups; '
-    $pattern = 'backup_[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}_[0-9]{4}\.[0-9]{2}\.[0-9]{2}_[0-9]{6}\.bak'
+    $pattern = 'backup_[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}_([0-9]{4}\.[0-9]{2}\.[0-9]{2}_[0-9]{6}|[0-9]{2}\.[0-9]{2}\.[0-9]{4}_[0-9]{9})\.bak'
     if (!$Delete) {
-        $list = 'find . -maxdepth 1 -regextype posix-extended -type f -regex "\./' + $pattern + '" -printf "%s %f\n"'
+        $list = 'export TZ=UTC; find . -maxdepth 1 -regextype posix-extended -type f -regex "\./' + $pattern + '" -printf "%s %f %T+ %i\n"'
         return "$Docker exec $Name sh -ec '$directory$list'"
     }
 
     $files = $BackupFiles.Split(',')
+    if ($BackupFiles.StartsWith('keep=', [StringComparison]::Ordinal)) {
+        # A masked filename cannot be reconstructed. Pin each file by inode and size, including the retained copy.
+        if ($files.Count -lt 2 -or $files.Count -gt 101) { throw 'invalid-backup-list' }
+        $files[0] = $files[0].Substring(5)
+        $inodes = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($ref in $files) {
+            if ($ref -cnotmatch '\A([1-9][0-9]{0,19}):[1-9][0-9]{0,19}\z' -or !$inodes.Add($Matches[1])) {
+                throw 'invalid-backup-list'
+            }
+        }
+        $lookup = 'find . -maxdepth 1 -regextype posix-extended -type f -links 1 -regex "\./' + $pattern +
+            '" -inum "${ref%:*}" -size "${ref#*:}c" -printf "%f"'
+        $remove = 'keep=""; for ref in "$@"; do shift; file=$(' + $lookup +
+            '); test -f "$file"; test ! -L "$file"; if test -z "$keep"; then keep=$file; else ' +
+            'test "$keep" -nt "$file"; set -- "$@" "$file"; fi; done; test -s "$keep"; test ! -L "$keep"; rm -- "$@"'
+        return "$Docker exec $Name sh -ec '$directory$remove' sh " + ($files -join ' ')
+    }
     if ($files.Count -gt 100) { throw 'too-many-backups' }
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($file in $files) {

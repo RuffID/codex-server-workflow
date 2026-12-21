@@ -1,3 +1,28 @@
+function Get-ReadPermissionFailure([string]$Action) {
+    if ($Action -cin 'Containers','ContainerStats','ContainerState','ContainerLogs','ContainerMounts',
+        'ContainerFileLogs','DockerDisk','DockerImages','BackupFiles','ContainerMemory','SqlMemoryLimits',
+        'WpfReleaseStatus','VolumeCreatedAt','VolumeEvents') {
+        return 'docker-socket-permission-denied'
+    }
+    if ($Action -cin 'Disk','DiskUsage','Memory','Processes','ServiceState','ServiceLogs','JournalStatus') {
+        return 'permission-denied'
+    }
+    return ''
+}
+
+function Get-SudoReadLine([hashtable]$Read, [switch]$WithPassword) {
+    if (!$Read -or !(Get-ReadPermissionFailure $Read.Action)) { throw 'unsupported-sudo-command' }
+    # Regenerate from the same validated arguments. Never accept a command string for elevation.
+    $line = Get-RemoteLine @Read
+    if ($Read.Action -ceq 'JournalStatus') {
+        # This fixed, parameterless diagnostic spans multiple shell statements.
+        $escaped = $line.Replace("'", "'\''")
+        $line = "/bin/sh -ec '$escaped'"
+    }
+    if ($WithPassword) { return "/usr/bin/sudo -k -S -p '' -- $line" }
+    return "sudo -n -- $line"
+}
+
 function Get-RemoteLine([string]$Action, [string]$Name, [int]$Lines, [string]$BackupFiles, [int]$JournalMiB,
                         [string]$LogDate, [string]$LogMatch, [int]$LogAfter, [string]$UntilUtc) {
     $docker = 'docker --host unix:///var/run/docker.sock'
@@ -57,6 +82,7 @@ function Get-RemoteLine([string]$Action, [string]$Name, [int]$Lines, [string]$Ba
         'SetJournalLimit' { return Get-JournalLimitLine $JournalMiB }
         'VacuumJournal'  { return "journalctl --rotate --vacuum-size=$($JournalMiB)M" }
         'PruneImages'    { return "$docker image prune --all --force" }
+        'PruneBuildCache' { return "$docker builder prune --all --force" }
         'DeleteBackups'  { return Get-BackupLine $docker $Name -Delete -BackupFiles $BackupFiles }
         default { throw 'unsupported-operation' }
     }
@@ -67,10 +93,25 @@ function Get-OperationHash([string[]]$Parts) {
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($inputBytes))
 }
 
-function Invoke-ChangeStep($Directory, $Thread, $Root, $Target, $Settings, $Action, $Name, $OperationId, $Confirmed, $BackupFiles, [int]$JournalMiB) {
+function Get-SudoCleanupLine([string]$Action, [string]$Name, [string]$BackupFiles) {
+    if ($Action -cnotin 'PruneImages','PruneBuildCache','DeleteBackups') { throw 'unsupported-sudo-cleanup' }
+    $line = Get-RemoteLine $Action $Name 1 $BackupFiles
+    return "/usr/bin/sudo -k -S -p '' -- $line"
+}
+
+function Invoke-ChangeStep($Directory, $Thread, $Root, $Target, $Settings, $Action, $Name, $OperationId, $Confirmed, $BackupFiles, [int]$JournalMiB,
+                           [switch]$SudoCleanup) {
     if (!$Thread) { throw 'chat-id-required' }
-    if ($Action -cnotin 'RestartService','RestartContainer','PruneImages','DeleteBackups','SetJournalLimit','VacuumJournal') { throw 'unsupported-change' }
-    $line = Get-RemoteLine $Action $Name 1 $BackupFiles $JournalMiB
+    if ($Action -cnotin 'RestartService','RestartContainer','PruneImages','PruneBuildCache','DeleteBackups','SetJournalLimit','VacuumJournal') { throw 'unsupported-change' }
+    $transport = @{}
+    if ($SudoCleanup) {
+        if ($JournalMiB) { throw 'unexpected-journal-size' }
+        $cleanup = @{Action=$Action; Name=$Name; BackupFiles=$BackupFiles}
+        $line = Get-SudoCleanupLine @cleanup
+        $transport.Cleanup = $cleanup
+    } else {
+        $line = Get-RemoteLine $Action $Name 1 $BackupFiles $JournalMiB
+    }
     $hash = Get-OperationHash @($Thread,$Root,$Target.project,$Target.server,$Settings.HOST,$Settings.PORT,$Settings.USER,$Settings.HOSTKEY,$line)
     if (!$OperationId) {
         if ($Confirmed) { throw 'prepare-first' }
@@ -90,7 +131,7 @@ function Invoke-ChangeStep($Directory, $Thread, $Root, $Target, $Settings, $Acti
     $used = Join-Path $Directory "$OperationId.used"
     [IO.File]::Move($path,$used)
     try {
-        $result = Invoke-PinnedTransport $Settings $line -Change
+        $result = Invoke-PinnedTransport $Settings $line -Change @transport
         [IO.File]::WriteAllText($used, $result.status)
         return $result
     } catch { return @{status='unknown'} }
