@@ -5,10 +5,16 @@ PowerShell-клиент для диагностики Linux, Docker и systemd �
 ## Установка на Windows
 
 1. Используйте PowerShell 7.5 или новее. Для SSH нужны локальные пакеты NuGet SSH.NET 2026.0.0, BouncyCastle.Cryptography 2.7.0, Microsoft.Extensions.Logging.Abstractions 8.0.3 и Microsoft.Extensions.DependencyInjection.Abstractions 8.0.2. Клиент проверяет каталог NUGET_PACKAGES или стандартный кеш пользователя. Автоматической установки нет.
-2. Установите [jira-workflow](https://github.com/RuffID/codex-jira-workflow) и укажите локальный путь к его клиенту. Регистрации проверяются локально. Клиент не использует токен Jira.
+2. Для привязок к репозиториям установите [jira-workflow](https://github.com/RuffID/codex-jira-workflow) и укажите локальный путь к его клиенту. Регистрации проверяются локально. Для независимого профиля Jira не требуется.
 3. Создайте рядом с этим файлом личный config.json с содержимым `{"schemaVersion":1,"repositories":[]}`. Схема записи показана в [config.example.json](config.example.json). Для регистрации проекта без привязки Jira используйте Register. Совпадение локального ключа с ключом Jira блокирует доступ до устранения конфликта.
 4. Установите папку skills/server-workflow в каталог скиллов Codex. В установленной копии создайте references/local-client.json с полем clientRepositoryPath и абсолютным путём к корню этого репозитория. Согласуйте правила запуска клиента в главном AGENTS.md.
 5. Через Resolve определите префикс переменных Windows User. Для первого сервера можно использовать KEY_SSH_*, для именованных — KEY_PROD_SSH_*, KEY_TEST_SSH_* и другие. Укажите HOST, PORT, USER и PASSWORD.
+
+## Общий сервер для нескольких проектов
+
+Создайте один независимый профиль через [Register](skills/server-workflow/references/client-usage.md#независимый-профиль). В дальнейшем указывайте его имя в любом рабочем каталоге, например «Подключись к профилю LAB5 и проверь диск». Клиент принимает `-ServerProfile LAB5` отдельно от параметров проекта. Согласие на подключение действует только в текущем чате и только для выбранного сервера.
+
+Список имён хранится в необязательном массиве `serverProfiles` личного config.json. У профиля собственные переменные Windows User `SERVER_PROFILE_LAB5_SSH_*`, отпечаток ключа и подтверждения операций. Регистрация одноимённого проекта не даёт ему доступ к профилю.
 
 ## Границы защиты
 

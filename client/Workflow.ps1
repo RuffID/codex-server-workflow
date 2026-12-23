@@ -1,17 +1,26 @@
 function Invoke-Workflow {
     param(
-        [string]$Command, [string]$RepositoryPath, [string]$Project, [string]$Server,
+        [string]$Command, [string]$RepositoryPath, [string]$Project, [string]$Server, [string]$ServerProfile,
         [string]$Action, [string]$Name, [int]$Lines = 100, [string]$OperationId,
         [string]$LogDate, [string]$LogMatch, [int]$LogAfter, [string]$UntilUtc,
         [string]$ExpectedFingerprint, [string]$BackupFiles, [int]$JournalMiB,
         [switch]$ReadApproved, [switch]$Confirmed, [switch]$SudoCleanup,
         [string]$Database, [string]$Query, [switch]$SqlReadApproved, [string]$Container
     )
-    $root = Get-RepositoryRoot $RepositoryPath
+    $standalone = $PSBoundParameters.ContainsKey('ServerProfile')
+    if ($standalone) {
+        if ($PSBoundParameters.ContainsKey('RepositoryPath') -or $PSBoundParameters.ContainsKey('Project') -or
+            $PSBoundParameters.ContainsKey('Server')) { throw 'mixed-server-targets' }
+        Assert-ServerProfile $ServerProfile
+        # A profile cannot collide with an absolute Windows repository path in a pending operation.
+        $root = "profile:$ServerProfile"
+    } else {
+        $root = Get-RepositoryRoot $RepositoryPath
+    }
     if ($SudoCleanup -and ($Command -cnotin 'Prepare','Execute' -or
         $Action -cnotin 'PruneImages','PruneBuildCache','DeleteBackups')) { throw 'unsupported-sudo-cleanup' }
     if ($Command -cin 'SqlSetup','SqlList','SqlRead') {
-        $allowed = @('Command','RepositoryPath','Project','Server')
+        $allowed = @('Command','RepositoryPath','Project','Server','ServerProfile')
         if ($Command -cne 'SqlSetup') { $allowed += 'Container','ReadApproved','SqlReadApproved' }
         if ($Command -ceq 'SqlRead') { $allowed += 'Database','Query' }
         foreach ($parameter in $PSBoundParameters.Keys) {
@@ -46,29 +55,46 @@ function Invoke-Workflow {
     }
     $base = Split-Path $PSScriptRoot -Parent
     $file = Join-Path $base 'config.json'
-    $jira = Get-JiraRegistry
-    if ($Command -ceq 'Register') {
-        if (!$Confirmed) { throw 'confirmation-required' }
-        return Add-Registration $jira $file $root $Project
+    if ($Command -ceq 'Register' -and !$Confirmed) { throw 'confirmation-required' }
+    if ($standalone) {
+        if ($Command -ceq 'Register') {
+            foreach ($parameter in $PSBoundParameters.Keys) {
+                if ($parameter -notin 'Command','ServerProfile','Confirmed') { throw 'unexpected-profile-parameters' }
+            }
+            return Add-ServerProfile $file $ServerProfile
+        }
+        $profiles = @(Get-ServerProfiles (Read-RegistryFile $file))
+        if ($profiles -cnotcontains $ServerProfile) {
+            if ($Command -ceq 'Resolve') { return @{status='unregistered-profile'; profile=$ServerProfile} }
+            throw 'profile-not-registered'
+        }
+        # Three components keep SSH settings and host key pins separate from every project/server pair.
+        $target = New-ServerTarget $null $ServerProfile "SERVER_PROFILE_${ServerProfile}_SSH_" @(Get-SettingNames)
+        $target.source = 'profile'
+        $target.profile = $ServerProfile
+        if ($Command -ceq 'Resolve') { return $target }
+    } else {
+        $jira = Get-JiraRegistry
+        if ($Command -ceq 'Register') { return Add-Registration $jira $file $root $Project }
+        $custom = Read-RegistryFile $file
+        $binding = Resolve-Registration $jira $custom $root
+        if (!$binding.keys.Count) { return @{status='unregistered'} }
+        if (!$Project -and $binding.keys.Count -eq 1) { $Project = $binding.keys[0] }
+        if (!$Project) { return @{status='select-project'; projects=$binding.keys} }
+        if ($binding.keys -cnotcontains $Project) { throw 'project-not-registered' }
+        $names = @(Get-SettingNames)
+        $servers = @(Get-ServerOptions $Project $names)
+        if (!$Server -and $servers.Count -eq 1) { $Server = $servers[0] }
+        if (!$Server) { return @{status='select-server'; project=$Project; servers=$servers} }
+        $target = Get-Target $Project $Server $names
+        if ($Command -ceq 'Resolve') {
+            $target.source = $binding.source
+            $target.servers = $servers
+            return $target
+        }
+        if (!$PSBoundParameters.ContainsKey('Project') -or !$PSBoundParameters.ContainsKey('Server') -or
+            !$PSBoundParameters.Project -or !$PSBoundParameters.Server) { throw 'explicit-target-required' }
     }
-    $custom = Read-RegistryFile $file
-    $binding = Resolve-Registration $jira $custom $root
-    if (!$binding.keys.Count) { return @{status='unregistered'} }
-    if (!$Project -and $binding.keys.Count -eq 1) { $Project = $binding.keys[0] }
-    if (!$Project) { return @{status='select-project'; projects=$binding.keys} }
-    if ($binding.keys -cnotcontains $Project) { throw 'project-not-registered' }
-    $names = @(Get-SettingNames)
-    $servers = @(Get-ServerOptions $Project $names)
-    if (!$Server -and $servers.Count -eq 1) { $Server = $servers[0] }
-    if (!$Server) { return @{status='select-server'; project=$Project; servers=$servers} }
-    $target = Get-Target $Project $Server $names
-    if ($Command -ceq 'Resolve') {
-        $target.source = $binding.source
-        $target.servers = $servers
-        return $target
-    }
-    if (!$PSBoundParameters.ContainsKey('Project') -or !$PSBoundParameters.ContainsKey('Server') -or
-        !$PSBoundParameters.Project -or !$PSBoundParameters.Server) { throw 'explicit-target-required' }
     if ($Command -ceq 'SqlSetup') { return Get-SqlSetup $target }
     if ($Command -cin 'SqlList','SqlRead') {
         if (!$ReadApproved) { throw 'read-approval-required' }
@@ -86,7 +112,7 @@ function Invoke-Workflow {
             if (!$ReadApproved) { throw 'read-approval-required' }
             if ($Action -cnotin 'Uptime','Disk','Memory','Processes','Containers','ContainerStats','ContainerState','ContainerMounts','ContainerLogs','ContainerFileLogs',
                 'ServiceState','ServiceLogs','DiskUsage','DockerDisk','DockerImages','BackupFiles','ContainerMemory','WpfReleaseStatus',
-                'VolumeCreatedAt','VolumeEvents','SqlMemoryLimits','JournalStatus') {
+                'VolumeCreatedAt','VolumeEvents','SqlMemoryLimits','JournalStatus','DockerNetwork','ContainerNetworks') {
                 throw 'unsupported-read'
             }
             $diagnostic = @{

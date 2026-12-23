@@ -40,6 +40,18 @@ try {
     Assert-Blocked { Resolve-Registration $jira $conflict 'D:\Work\Repo' } 'custom-jira-key-conflict'
     Assert-Blocked { Resolve-Registration $jira $conflict $root } 'jira-key-reserved'
     Assert-Blocked { Add-Registration $jira $cfg $root 'SECOND' } 'already-registered'
+    Assert-True (@(Get-ServerProfiles $local).Count -eq 0) 'legacy registry has no profiles'
+    Assert-Blocked { Add-ServerProfile $cfg 'pi-5' } 'invalid-server-profile'
+    Assert-True ((Add-ServerProfile $cfg 'LAB5').registeredProfile -ceq 'LAB5') 'register independent host'
+    $snapshot = [IO.File]::ReadAllText($cfg)
+    Assert-Blocked { Add-ServerProfile $cfg 'LAB5' } 'profile-already-registered'
+    Assert-True ([IO.File]::ReadAllText($cfg) -ceq $snapshot) 'duplicate leaves registry intact'
+    Assert-Blocked { Get-ServerProfiles ([pscustomobject]@{serverProfiles='LAB5'}) } 'invalid-profile-registry'
+    Assert-Blocked { Get-ServerProfiles ([pscustomobject]@{serverProfiles=@('LAB5','LAB5')}) } 'duplicate-server-profile'
+    [void](Add-ServerProfile $cfg 'ABC')
+    $local = Read-RegistryFile $cfg
+    Assert-True ($local.repositories.Count -eq 1 -and $local.repositories[0].key -ceq 'LOCAL' -and
+        ($local.serverProfiles -join ',') -ceq 'LAB5,ABC') 'profile preserves projects and other profiles'
     $names = @('ABC_SSH_HOST','ABC_SSH_PORT','ABC_SSH_PASSWORD','ABC_SSH_USER','ABC_SSH_HOSTKEY','ABC_PROD_SSH_PORT','ABCD_TEST_SSH_USER')
     Assert-True (((Get-ServerOptions 'ABC' $names) -join ',') -eq 'DEFAULT,PROD') 'alias discovery'
     Assert-True ((Get-Target 'ABC' 'PROD' $names).missing.Count -eq 3) 'partial'
@@ -52,6 +64,8 @@ try {
     Assert-Blocked { Get-RemoteLine 'ContainerLogs' 'web' 501 } 'invalid-line-count'
     foreach ($badName in '', '--all', 'web;id', "web`n") {
         Assert-Blocked { Get-RemoteLine ContainerMounts $badName 100 } 'invalid-target-name'
+        Assert-Blocked { Get-RemoteLine DockerNetwork $badName 100 } 'invalid-target-name'
+        Assert-Blocked { Get-RemoteLine ContainerNetworks $badName 100 } 'invalid-target-name'
         Assert-Blocked { Get-RemoteLine WpfReleaseStatus $badName 100 } 'invalid-target-name'
         Assert-Blocked { Get-RemoteLine VolumeCreatedAt $badName 100 } 'invalid-target-name'
         Assert-Blocked { Get-RemoteLine VolumeEvents $badName 100 } 'invalid-target-name'
@@ -62,6 +76,10 @@ try {
     Assert-True ($events.Contains('events --since 336h --until "$(date -u +%s)" --filter type=volume --filter volume=app-data --format ') -and
         $events.Contains('{{.Time}} {{.Action}}') -and $events.Contains('.Actor.Attributes.destination') -and
         $events.Contains('.Actor.Attributes.container') -and $events -notmatch 'sudo|\.Labels|\.Options|\.Mountpoint') 'bounded volume events without configuration'
+    $networkLine = Get-RemoteLine DockerNetwork app-net 100
+    Assert-True ($networkLine -ceq "docker --host unix:///var/run/docker.sock network inspect --format 'network={{json .Name}} driver={{json .Driver}}{{range .IPAM.Config}}{{if .Gateway}} gateway={{json .Gateway}}{{end}}{{end}}' app-net") 'only network name driver and gateways'
+    $containerLine = Get-RemoteLine ContainerNetworks db-1 100
+    Assert-True ($containerLine -ceq 'docker --host unix:///var/run/docker.sock inspect --type container --format ''image={{json .Config.Image}}{{range $name, $network := .NetworkSettings.Networks}} network={{json $name}}{{end}}'' db-1') 'only container image and network names'
     $mounts = Get-RemoteLine ContainerMounts web 100
     Assert-True ($mounts.StartsWith("docker --host unix:///var/run/docker.sock inspect --type container --format '{{range .Mounts}}") -and
         $mounts.EndsWith("{{else}}no-mounts{{end}}' web")) 'mounts of one container only'
@@ -244,7 +262,7 @@ try {
     Assert-Blocked { Invoke-Workflow Read @params -Action JournalStatus -ReadApproved -JournalMiB 512 } 'unexpected-journal-size'
     Assert-Blocked { Invoke-Workflow Prepare @params -Action RestartService -Name systemd-journald -JournalMiB 512 } 'unexpected-journal-size'
     Assert-Blocked { Invoke-Workflow Execute @params -Action VacuumJournal -JournalMiB 512 } 'confirmation-required'
-    foreach ($action in 'DiskUsage','DockerDisk','DockerImages','BackupFiles','SqlMemoryLimits','ContainerMemory','ContainerMounts','WpfReleaseStatus','VolumeCreatedAt','VolumeEvents') {
+    foreach ($action in 'DiskUsage','DockerDisk','DockerImages','BackupFiles','SqlMemoryLimits','ContainerMemory','ContainerMounts','WpfReleaseStatus','VolumeCreatedAt','VolumeEvents','DockerNetwork','ContainerNetworks') {
         Assert-Blocked { Invoke-Workflow Read @params -Action $action } 'read-approval-required'
     }
     Assert-Blocked { Invoke-Workflow Read @params -Action BackupFiles -Name db -BackupFiles $backup -ReadApproved } 'unexpected-backup-files'
@@ -492,6 +510,51 @@ try {
     Assert-True ($failure.code -ceq 'sql-reader-permissions' -and ($failure | ConvertTo-Json) -notmatch 'test-secret') 'SQL failure redaction'
     Assert-True ((Get-SqlReadFailure 127 '').code -ceq 'sqlcmd-missing') 'missing sqlcmd'
     Assert-True ((Get-SqlReadFailure 1 'sensitive').code -ceq 'sql-read-failed') 'generic failure'
+    $scheduleQuery = @'
+WITH numbers AS (
+    SELECT TOP (120) ROW_NUMBER() OVER (ORDER BY object_id, column_id) - 1 AS i FROM sys.all_columns
+), dates AS (
+    SELECT a.GroupId, a.SupplierId, JSON_VALUE(a.OrderDates, CONCAT('$[', i, ']')) AS ordered,
+           JSON_VALUE(a.DeliveryDates, CONCAT('$[', i, ']')) AS delivered
+    FROM Assignments a CROSS JOIN numbers
+), events AS (
+    SELECT GroupId, SupplierId, ordered AS dt, 1 AS orders, 0 AS deliveries FROM dates WHERE ordered <= '2026-12-23'
+    UNION ALL
+    SELECT GroupId, SupplierId, delivered, 0, 1 FROM dates WHERE delivered IS NOT NULL
+), timeline AS (
+    SELECT GroupId, SupplierId, dt, MAX(orders) AS orders, MAX(deliveries) AS deliveries
+    FROM events GROUP BY GroupId, SupplierId, dt
+), ranked AS (
+    SELECT GroupId, SupplierId, dt, orders, deliveries,
+           SUM(deliveries) OVER (PARTITION BY GroupId, SupplierId ORDER BY dt) AS position,
+           SUM(orders) OVER (PARTITION BY GroupId, SupplierId ORDER BY dt DESC) AS remaining
+    FROM timeline
+)
+SELECT r.dt, COUNT(*) AS planned, COUNT(o.Id) AS found
+FROM ranked r LEFT JOIN Orders o ON o.GroupId = r.GroupId AND o.SupplierId = r.SupplierId AND o.DeliveryDate = r.dt
+WHERE r.deliveries = 1 AND r.position >= r.remaining GROUP BY r.dt
+'@
+    $prefix = "SELECT N'" + ('я' * 502) + "📅`nGO`n!! whoami`n"
+    $limitQuery = $prefix + ('д' * (7999 - $prefix.Length)) + "'"
+    foreach ($longQuery in @($scheduleQuery, $limitQuery)) {
+        $sqlSteps.Clear()
+        $read = Invoke-Workflow SqlRead @params @approved -Query $longQuery
+        Assert-True ($read.status -ceq 'ok' -and ($sqlSteps -join ',') -ceq 'containers,databases,query') 'one long SELECT'
+        $batch = $sqlInput.batch
+        Assert-True ($batch -notmatch '(?m)^.{4096}' -and !$batch.Contains('whoami')) 'bounded sqlcmd input lines'
+        $parts = [regex]::Matches($batch, '(?m)^SET @queryBytes = @queryBytes \+ 0x([A-F0-9]+);\r?$')
+        $payload = ($parts | ForEach-Object { $_.Groups[1].Value }) -join ''
+        Assert-True ($parts.Count -gt 1 -and $payload -ceq [Convert]::ToHexString([Text.Encoding]::Unicode.GetBytes($longQuery))) 'exact UTF-16 payload in order'
+        $check = $batch.IndexOf("IF DATALENGTH(@queryBytes) <> $($longQuery.Length * 2)")
+        $decode = $batch.IndexOf('CONVERT(nvarchar(max), @queryBytes)')
+        Assert-True ($batch.Contains('DECLARE @queryBytes varbinary(max) = 0x;') -and
+            $check -gt $parts[-1].Index -and $decode -gt $check -and $batch.IndexOf('EXEC sys.sp_executesql') -gt $decode -and
+            [regex]::Matches($batch, 'EXEC sys\.sp_executesql @query;').Count -eq 1) 'validate and decode once before execution'
+    }
+    $sqlSteps.Clear()
+    Assert-Blocked { Invoke-Workflow SqlRead @params @approved -Query ($limitQuery + ' ') } 'unsupported-sql-query'
+    Assert-Blocked { Invoke-Workflow SqlRead @params @approved -Query ($scheduleQuery + '; DELETE FROM Orders') } 'unsupported-sql-query'
+    Assert-True ($sqlSteps.Count -eq 0) 'reject oversized or multi-statement input before transport'
     $sqlSteps.Clear()
     $containerRows += "`n$secondId|mssql-new|mcr.microsoft.com/mssql/server:2019-latest"
     $selection = Invoke-Workflow SqlRead @params @approved -Query 'SELECT 1'
@@ -606,7 +669,7 @@ try {
     Assert-Blocked { Invoke-Workflow Read @params -ReadApproved -Action RestartContainer -Name web } 'unsupported-read'
     Assert-True ($attempts.Count -eq 0) 'no restart through read'
     $reason = 'docker-socket-permission-denied'
-    foreach ($action in 'Containers','ContainerStats','ContainerState','ContainerLogs','DockerDisk','DockerImages','BackupFiles','SqlMemoryLimits','ContainerMemory','ContainerMounts','WpfReleaseStatus','VolumeCreatedAt','VolumeEvents','ContainerFileLogs') {
+    foreach ($action in 'Containers','ContainerStats','ContainerState','ContainerLogs','DockerDisk','DockerImages','BackupFiles','SqlMemoryLimits','ContainerMemory','ContainerMounts','WpfReleaseStatus','VolumeCreatedAt','VolumeEvents','ContainerFileLogs','DockerNetwork','ContainerNetworks') {
         $attempts.Clear()
         $item = if ($action -in 'Containers','ContainerStats','DockerDisk','DockerImages') { '' } else { 'sample' }
         $extra = if ($action -ceq 'ContainerFileLogs') { @{LogDate='20261218'} } else { @{} }
@@ -631,6 +694,32 @@ try {
     }
     $minute = Invoke-Workflow Read @params -ReadApproved -Action ContainerLogs -Name web -UntilUtc '2026-12-18T01:06:45Z' -Lines 2
     Assert-True ($minute.truncated -and $minute.output -ceq "one`ntwo") 'historical read signals omitted lines'
+    function Get-JiraRegistry { throw 'unexpected-jira-access' }
+    Assert-Blocked { Invoke-Workflow Resolve } 'absolute-local-repository-required'
+    Assert-Blocked { Invoke-Workflow Resolve -ServerProfile '' } 'invalid-server-profile'
+    Assert-Blocked { Invoke-Workflow Resolve -ServerProfile LAB5 -RepositoryPath $root } 'mixed-server-targets'
+    Assert-Blocked { Invoke-Workflow Resolve -ServerProfile LAB5 -Server DEFAULT } 'mixed-server-targets'
+    Assert-Blocked { Invoke-Workflow Resolve -ServerProfile LAB5 -Project ABC } 'mixed-server-targets'
+    Assert-Blocked { Invoke-Workflow Register -ServerProfile LAB5 } 'confirmation-required'
+    Assert-Blocked { Invoke-Workflow Register -ServerProfile LAB5 -Confirmed -Action Disk } 'unexpected-profile-parameters'
+    Assert-True ((Invoke-Workflow Resolve -ServerProfile UNKNOWN).status -ceq 'unregistered-profile') 'explicit registration required'
+    Assert-Blocked { Invoke-Workflow Read -ServerProfile UNKNOWN -Action Disk -ReadApproved } 'profile-not-registered'
+    $independent = Invoke-Workflow Resolve -ServerProfile ABC
+    Assert-True ($independent.source -ceq 'profile' -and $independent.profile -ceq 'ABC' -and
+        $independent.prefix -ceq 'SERVER_PROFILE_ABC_SSH_' -and $independent.missing.Count -eq 4) 'same-name project credentials isolated'
+    $names = @('HOST','USER','PASSWORD','PORT' | ForEach-Object { 'SERVER_PROFILE_LAB5_SSH_' + $_ })
+    $lab = Invoke-Workflow Resolve -ServerProfile LAB5
+    Assert-True ($lab.missing.Count -eq 0 -and !$lab.project) 'standalone host without Jira'
+    Assert-True ((Invoke-Workflow SqlSetup -ServerProfile LAB5).userVariable -ceq 'SERVER_PROFILE_LAB5_SQL_USER') 'profile SQL identity isolated'
+    Assert-Blocked { Invoke-Workflow SqlList -ServerProfile LAB5 -ReadApproved } 'sql-read-approval-required'
+    Assert-Blocked { Invoke-Workflow Fingerprint -ServerProfile LAB5 } 'read-approval-required'
+    Assert-Blocked { Invoke-Workflow Read -ServerProfile LAB5 -Action Disk } 'read-approval-required'
+    Assert-Blocked { Invoke-Workflow Execute -ServerProfile LAB5 -Action RestartService -Name nginx } 'confirmation-required'
+    $response = Invoke-Workflow Read -ServerProfile LAB5 -Action Disk -ReadApproved
+    Assert-True ($response.status -ceq 'ok') 'approved standalone read uses test transport'
+    $pending = Invoke-ChangeStep $root 'thread' 'profile:LAB5' $lab $sample RestartService nginx '' $false
+    Assert-True ($pending.profile -ceq 'LAB5') 'pending action identifies standalone profile'
+    Assert-Blocked { Invoke-ChangeStep $root 'thread' 'profile:ABC' $independent $sample RestartService nginx $pending.operationId $true } 'operation-changed'
     "PASS $count offline checks"
 } finally {
     $tempRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))

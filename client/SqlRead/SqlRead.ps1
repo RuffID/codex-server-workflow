@@ -1,5 +1,5 @@
 function Get-SqlIdentity($Target) {
-    $id = $Target.project + '_' + $Target.server
+    $id = if ($Target.project) { $Target.project + '_' + $Target.server } else { 'SERVER_PROFILE_' + $Target.server }
     return @{login=('codex_ro_' + $id); prefix=($id + '_SQL_')}
 }
 
@@ -90,6 +90,12 @@ GO
     }
 
     $hex = [Convert]::ToHexString([Text.Encoding]::Unicode.GetBytes($Query))
+    # Keep sqlcmd input lines short. Decode only after joining all UTF-16 bytes.
+    $chunkSize = 2048
+    $chunks = for ($offset = 0; $offset -lt $hex.Length; $offset += $chunkSize) {
+        $length = [Math]::Min($chunkSize, $hex.Length - $offset)
+        "SET @queryBytes = @queryBytes + 0x$($hex.Substring($offset, $length));"
+    }
     return @"
 $guard
 IF DB_ID() <= 4
@@ -125,7 +131,11 @@ ORDER BY permission_name;
 IF @denial IS NOT NULL
     THROW 51000, @denial, 1;
 SET ROWCOUNT 500;
-DECLARE @query nvarchar(max) = CONVERT(nvarchar(max), 0x$hex);
+DECLARE @queryBytes varbinary(max) = 0x;
+$($chunks -join "`n")
+IF DATALENGTH(@queryBytes) <> $($Query.Length * 2)
+    THROW 51000, 'Invalid query length', 1;
+DECLARE @query nvarchar(max) = CONVERT(nvarchar(max), @queryBytes);
 EXEC sys.sp_executesql @query;
 GO
 "@

@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Command,
-    [Parameter(Mandatory)][string]$RepositoryPath,
+    [string]$RepositoryPath, [string]$ServerProfile,
     [string]$Project, [string]$Server, [string]$Action,
     [string]$Name, [int]$Lines = 100, [string]$OperationId,
     [string]$LogDate, [string]$LogMatch, [int]$LogAfter, [string]$UntilUtc,

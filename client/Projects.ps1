@@ -74,22 +74,58 @@ function Assert-CustomKey($Jira, [string]$Key) {
     }
 }
 
-function Add-Registration($Jira, [string]$File, [string]$Root, [string]$Key) {
-    Assert-CustomKey $Jira $Key
-    if (!(Test-Path -LiteralPath $Root -PathType Container)) { throw 'repository-missing' }
+function Update-ServerRegistry([string]$File, [scriptblock]$Update) {
     $lock = [IO.File]::Open("$File.lock", 'OpenOrCreate', 'ReadWrite', 'None')
     try {
         $custom = Read-RegistryFile $File
+        $result = & $Update $custom
+        $temp = "$File.$([guid]::NewGuid()).tmp"
+        [IO.File]::WriteAllText($temp, ($custom | ConvertTo-Json -Depth 8))
+        [IO.File]::Move($temp, $File, $true)
+        return $result
+    } finally { $lock.Dispose() }
+}
+
+function Add-Registration($Jira, [string]$File, [string]$Root, [string]$Key) {
+    Assert-CustomKey $Jira $Key
+    if (!(Test-Path -LiteralPath $Root -PathType Container)) { throw 'repository-missing' }
+    return Update-ServerRegistry $File {
+        param($custom)
         if ((Resolve-Registration $Jira $custom $Root).source -ne 'none') { throw 'already-registered' }
         foreach ($item in $custom.repositories) {
             if ($item.key -eq $Key) { throw 'custom-key-in-use' }
         }
         $custom.repositories += @{path=$Root; key=$Key}
-        $temp = "$File.$([guid]::NewGuid()).tmp"
-        [IO.File]::WriteAllText($temp, ($custom | ConvertTo-Json -Depth 8))
-        [IO.File]::Move($temp, $File, $true)
         return @{registered=$Key}
-    } finally { $lock.Dispose() }
+    }
+}
+
+function Assert-ServerProfile([string]$Id) {
+    if ($Id -cnotmatch '\A[A-Z][A-Z0-9]{0,31}\z') { throw 'invalid-server-profile' }
+}
+
+function Get-ServerProfiles($Registry) {
+    if (!$Registry.PSObject.Properties['serverProfiles']) { return }
+    if ($Registry.serverProfiles -isnot [array]) { throw 'invalid-profile-registry' }
+    $seen = @{}
+    foreach ($id in $Registry.serverProfiles) {
+        if ($id -isnot [string]) { throw 'invalid-profile-registry' }
+        Assert-ServerProfile $id
+        if ($seen.ContainsKey($id)) { throw 'duplicate-server-profile' }
+        $seen[$id] = $true
+    }
+    return $Registry.serverProfiles
+}
+
+function Add-ServerProfile([string]$File, [string]$Id) {
+    Assert-ServerProfile $Id
+    return Update-ServerRegistry $File {
+        param($custom)
+        $profiles = @(Get-ServerProfiles $custom)
+        if ($profiles -ccontains $Id) { throw 'profile-already-registered' }
+        $custom | Add-Member -NotePropertyName serverProfiles -NotePropertyValue ($profiles + $Id) -Force
+        return @{registeredProfile=$Id}
+    }
 }
 
 function Get-SettingNames {
@@ -116,7 +152,10 @@ function Get-Target([string]$Key, [string]$Server, [string[]]$Names) {
     Assert-ProjectKey $Key
     if ($Server -cnotmatch '\A[A-Z][A-Z0-9]{0,31}\z') { throw 'invalid-server' }
     $prefix = if ($Server -ceq 'DEFAULT') { $Key } else { $Key + '_' + $Server }
-    $prefix += '_SSH_'
+    return New-ServerTarget $Key $Server ($prefix + '_SSH_') $Names
+}
+
+function New-ServerTarget($Key, [string]$Server, [string]$Prefix, [string[]]$Names) {
     $missing = @(foreach ($field in 'HOST','PORT','USER','PASSWORD') {
         if ($Names -notcontains ($prefix + $field)) { $prefix + $field }
     })

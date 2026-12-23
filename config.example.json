@@ -1,5 +1,6 @@
 {
   "schemaVersion": 1,
+  "serverProfiles": ["LAB5"],
   "repositories": [
     { "path": "D:/Work/PersonalSite", "key": "MYSITE" }
   ]

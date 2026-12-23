@@ -1,7 +1,7 @@
 function Get-ReadPermissionFailure([string]$Action) {
     if ($Action -cin 'Containers','ContainerStats','ContainerState','ContainerLogs','ContainerMounts',
         'ContainerFileLogs','DockerDisk','DockerImages','BackupFiles','ContainerMemory','SqlMemoryLimits',
-        'WpfReleaseStatus','VolumeCreatedAt','VolumeEvents') {
+        'WpfReleaseStatus','VolumeCreatedAt','VolumeEvents','DockerNetwork','ContainerNetworks') {
         return 'docker-socket-permission-denied'
     }
     if ($Action -cin 'Disk','DiskUsage','Memory','Processes','ServiceState','ServiceLogs','JournalStatus') {
@@ -31,7 +31,8 @@ function Get-RemoteLine([string]$Action, [string]$Name, [int]$Lines, [string]$Ba
         if ($JournalMiB -le 0) { throw 'invalid-journal-size' }
     } elseif ($JournalMiB) { throw 'unexpected-journal-size' }
     if ($Action -cin 'ContainerLogs','ContainerFileLogs','ContainerState','ContainerMounts','RestartContainer','ServiceState','ServiceLogs','RestartService',
-        'DiskUsage','BackupFiles','DeleteBackups','ContainerMemory','WpfReleaseStatus','VolumeCreatedAt','VolumeEvents','SqlMemoryLimits','SqlMemory') {
+        'DiskUsage','BackupFiles','DeleteBackups','ContainerMemory','WpfReleaseStatus','VolumeCreatedAt','VolumeEvents','SqlMemoryLimits','SqlMemory',
+        'DockerNetwork','ContainerNetworks') {
         if ($Name -cnotmatch '\A[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\z') { throw 'invalid-target-name' }
     } elseif ($Name) { throw 'unexpected-target-name' }
     if ($Lines -lt 1 -or $Lines -gt 500) { throw 'invalid-line-count' }
@@ -57,6 +58,14 @@ function Get-RemoteLine([string]$Action, [string]$Name, [int]$Lines, [string]$Ba
         'Containers'     { return "$docker ps -a --format '{{.Names}} {{.Status}}'" }
         'ContainerStats' { return "$docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}'" }
         'ContainerState' { return "$docker inspect --type container --format '{{.State.Status}} {{.State.StartedAt}} {{.RestartCount}}' $Name" }
+        'DockerNetwork' {
+            $format = 'network={{json .Name}} driver={{json .Driver}}{{range .IPAM.Config}}{{if .Gateway}} gateway={{json .Gateway}}{{end}}{{end}}'
+            return "$docker network inspect --format '$format' $Name"
+        }
+        'ContainerNetworks' {
+            $format = 'image={{json .Config.Image}}{{range $name, $network := .NetworkSettings.Networks}} network={{json $name}}{{end}}'
+            return "$docker inspect --type container --format '$format' $Name"
+        }
         'ContainerMounts' {
             $format = '{{range .Mounts}}type={{.Type}} {{if .Name}}volume={{json .Name}} {{end}}destination={{json .Destination}} rw={{println .RW}}{{else}}no-mounts{{end}}'
             return "$docker inspect --type container --format '$format' $Name"
@@ -119,6 +128,9 @@ function Invoke-ChangeStep($Directory, $Thread, $Root, $Target, $Settings, $Acti
         $id = [guid]::NewGuid().ToString('N')
         $path = Join-Path $Directory "$id.pending"
         [IO.File]::WriteAllText($path, $hash)
+        if (!$Target.project) {
+            return @{status='pending'; profile=$Target.server; command=$line; operationId=$id}
+        }
         return @{status='pending'; project=$Target.project; server=$Target.server; command=$line; operationId=$id}
     }
     if (!$Confirmed) { throw 'confirmation-required' }
